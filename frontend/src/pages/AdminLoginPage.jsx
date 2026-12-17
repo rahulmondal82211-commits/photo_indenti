@@ -34,13 +34,6 @@ export function AdminLoginPage() {
     }
   };
 
-  const fillDemoCredentials = () => {
-    setMode('login');
-    setEmail('photographer@trippix.app');
-    setPassword('TripPixAdmin2026!');
-    setError('');
-  };
-
   return (
     <div className="flex min-h-screen flex-col justify-center bg-canvas px-4 py-12 sm:px-6 lg:px-8">
       <div className="mx-auto w-full max-w-md">
@@ -158,24 +151,6 @@ export function AdminLoginPage() {
               )}
             </button>
           </form>
-
-          <div className="mt-6 rounded-xl border border-zinc-200 bg-canvas p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-semibold text-ink">Demo Photographer Account</p>
-                <p className="mt-0.5 text-[11px] text-ink-subtle">
-                  photographer@trippix.app · TripPixAdmin2026!
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={fillDemoCredentials}
-                className="btn-secondary !px-3 !py-1.5 text-xs"
-              >
-                Use Demo
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     </div>

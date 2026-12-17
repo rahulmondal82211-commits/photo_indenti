@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageFilter
 
 from app.db import delete_rows
 
@@ -15,15 +15,19 @@ BASE_URL = "http://127.0.0.1:5173"
 FIXTURES = Path("tests/fixtures")
 
 
-def _make_variant(path: Path, brightness: float = 1.0, crop_frac: float = 0.0) -> bytes:
+def _make_variant(path: Path, brightness: float = 1.0, crop_frac: float = 0.0, blur: float = 0.0, rotate: float = 0.0) -> bytes:
     with Image.open(path) as img:
         img = img.convert("RGB")
         w, h = img.size
         if crop_frac > 0:
             dx, dy = int(w * crop_frac), int(h * crop_frac)
             img = img.crop((dx, dy, w - dx, h - dy))
+        if rotate != 0.0:
+            img = img.rotate(rotate, expand=True, fillcolor=(128, 128, 128))
         if brightness != 1.0:
             img = ImageEnhance.Brightness(img).enhance(brightness)
+        if blur > 0:
+            img = img.filter(ImageFilter.GaussianBlur(radius=blur))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=90)
         return buf.getvalue()
@@ -208,7 +212,7 @@ def main() -> None:
                 assert set(zf.namelist()) == {"solo_a.jpg", "group_ab.jpg"}
             print("[OK] Personal galleries, pagination, authorized individual & ZIP downloads, and 401/403 RBAC isolation")
 
-            # 8. Report Incorrect Match + Admin Review + Participants List
+            # 8. Report Incorrect Match + Uncertain Match Manual Review + Participants List
             rep = c.post(f"/api/participant/trips/{trip_id}/photos/{by_name['group_ab.jpg']}/report", headers=alice_headers, json={"reason": "Test report"})
             assert rep.status_code == 200
 
@@ -216,9 +220,32 @@ def main() -> None:
             assert len(revs) == 1
             assert c.post(f"/api/admin/trips/{trip_id}/ai/reviews/{revs[0]['match_id']}", headers=admin_headers, json={"decision": "reject"}).status_code == 200
 
+            # Test uncertain match queue: set match_threshold=0.80 & uncertain_threshold=0.30 and upload a tilted/blurred selfie of Bob (~0.76 similarity)
+            assert c.patch(f"/api/admin/trips/{trip_id}", headers=admin_headers, json={"match_threshold": 0.80, "uncertain_threshold": 0.30}).status_code == 200
+            bob_blur_selfie = _make_variant(FIXTURES / "person_b_1.jpg", brightness=0.60, blur=6.0, rotate=25.0)
+            sb_unc = c.post(
+                f"/api/participant/trips/{trip_id}/selfie",
+                headers=bob_headers,
+                data={"consent_given": "true"},
+                files={"file": ("bob_uncertain.jpg", bob_blur_selfie, "image/jpeg")},
+            )
+            assert sb_unc.status_code == 200, sb_unc.text
+            assert sb_unc.json()["matched_count"] == 0, sb_unc.json()
+            assert sb_unc.json()["uncertain_count"] >= 1, sb_unc.json()
+            # Uncertain matches must NOT appear in Bob's gallery
+            gb_unc = c.get(f"/api/participant/trips/{trip_id}/gallery", headers=bob_headers).json()
+            assert gb_unc["photos"] == []
+
+            # Admin manually reviews and approves one uncertain match
+            unc_revs = c.get(f"/api/admin/trips/{trip_id}/ai/reviews?status=uncertain", headers=admin_headers).json()["reviews"]
+            assert len(unc_revs) >= 1
+            assert c.post(f"/api/admin/trips/{trip_id}/ai/reviews/{unc_revs[0]['match_id']}", headers=admin_headers, json={"decision": "approve"}).status_code == 200
+            gb_after_approve = c.get(f"/api/participant/trips/{trip_id}/gallery", headers=bob_headers).json()
+            assert len(gb_after_approve["photos"]) == 1
+
             parts = c.get(f"/api/admin/trips/{trip_id}/participants", headers=admin_headers).json()["participants"]
             assert len(parts) == 2
-            print("[OK] Report match, Admin AI review, and Trip Participants list")
+            print("[OK] Report match, Uncertain match manual review (hidden until approved), and Trip Participants list")
 
             # 9. Deletions (Face Data, Photo, Participant, Account, Trip)
             assert c.delete(f"/api/participant/trips/{trip_id}/face-data", headers=alice_headers).status_code == 200
