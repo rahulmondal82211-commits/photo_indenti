@@ -1,8 +1,7 @@
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.config import settings
-from app.db import execute, fetch_one, now_iso
+from app.db import db_bool, insert_row, now_iso, select_one
 from app.schemas import (
     AdminLoginRequest,
     AdminRegisterRequest,
@@ -24,10 +23,6 @@ CONSENT_POLICY_TEXT = (
 )
 
 
-def _bool_val(v: bool):
-    return v if settings.use_postgres else (1 if v else 0)
-
-
 def _sanitize_user(u: dict) -> dict:
     return {
         "id": u["id"],
@@ -40,10 +35,7 @@ def _sanitize_user(u: dict) -> dict:
 
 @router.post("/admin/login")
 def admin_login(body: AdminLoginRequest):
-    user = fetch_one(
-        "SELECT * FROM users WHERE email = ?",
-        (body.email.strip().lower(),),
-    )
+    user = select_one("users", {"email": body.email.strip().lower()})
     if not user or user["role"] != "admin" or not verify_password(body.password, user["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -56,17 +48,23 @@ def admin_login(body: AdminLoginRequest):
 @router.post("/admin/register", status_code=status.HTTP_201_CREATED)
 def admin_register(body: AdminRegisterRequest):
     email = body.email.strip().lower()
-    existing = fetch_one("SELECT id FROM users WHERE email = ?", (email,))
+    existing = select_one("users", {"email": email}, columns="id")
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists.")
 
     user_id = str(uuid.uuid4())
     created = now_iso()
-    execute(
-        "INSERT INTO users (id, email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (user_id, email, body.name.strip(), hash_password(body.password), "admin", created),
+    user = insert_row(
+        "users",
+        {
+            "id": user_id,
+            "email": email,
+            "name": body.name.strip(),
+            "password_hash": hash_password(body.password),
+            "role": "admin",
+            "created_at": created,
+        },
     )
-    user = fetch_one("SELECT * FROM users WHERE id = ?", (user_id,))
     token = create_access_token(user["id"], user["role"], user["email"])
     return {"access_token": token, "user": _sanitize_user(user)}
 
@@ -80,12 +78,12 @@ def participant_register(body: ParticipantRegisterRequest):
         )
 
     trip_code = body.trip_code.strip().upper()
-    trip = fetch_one("SELECT * FROM trips WHERE trip_code = ?", (trip_code,))
+    trip = select_one("trips", {"trip_code": trip_code})
     if not trip or not trip["is_active"]:
         raise HTTPException(status_code=404, detail="Trip code not found or inactive.")
 
     email = body.email.strip().lower()
-    existing = fetch_one("SELECT * FROM users WHERE email = ?", (email,))
+    existing = select_one("users", {"email": email})
     if existing:
         if existing["role"] != "participant":
             raise HTTPException(
@@ -100,44 +98,35 @@ def participant_register(body: ParticipantRegisterRequest):
         user = existing
     else:
         user_id = str(uuid.uuid4())
-        execute(
-            "INSERT INTO users (id, email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                user_id,
-                email,
-                body.name.strip(),
-                hash_password(body.password),
-                "participant",
-                now_iso(),
-            ),
+        user = insert_row(
+            "users",
+            {
+                "id": user_id,
+                "email": email,
+                "name": body.name.strip(),
+                "password_hash": hash_password(body.password),
+                "role": "participant",
+                "created_at": now_iso(),
+            },
         )
-        user = fetch_one("SELECT * FROM users WHERE id = ?", (user_id,))
 
-    membership = fetch_one(
-        "SELECT * FROM trip_participants WHERE trip_id = ? AND user_id = ?",
-        (trip["id"], user["id"]),
-    )
+    membership = select_one("trip_participants", {"trip_id": trip["id"], "user_id": user["id"]})
     if not membership:
         part_id = str(uuid.uuid4())
         ts = now_iso()
-        execute(
-            """
-            INSERT INTO trip_participants (
-                id, trip_id, user_id, consent_given, consent_timestamp, consent_text, selfie_verified, joined_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                part_id,
-                trip["id"],
-                user["id"],
-                _bool_val(True),
-                ts,
-                CONSENT_POLICY_TEXT,
-                _bool_val(False),
-                ts,
-            ),
+        membership = insert_row(
+            "trip_participants",
+            {
+                "id": part_id,
+                "trip_id": trip["id"],
+                "user_id": user["id"],
+                "consent_given": db_bool(True),
+                "consent_timestamp": ts,
+                "consent_text": CONSENT_POLICY_TEXT,
+                "selfie_verified": db_bool(False),
+                "joined_at": ts,
+            },
         )
-        membership = fetch_one("SELECT * FROM trip_participants WHERE id = ?", (part_id,))
 
     token = create_access_token(user["id"], user["role"], user["email"])
     return {
@@ -160,7 +149,7 @@ def participant_register(body: ParticipantRegisterRequest):
 @router.post("/participant/login")
 def participant_login(body: ParticipantLoginRequest):
     email = body.email.strip().lower()
-    user = fetch_one("SELECT * FROM users WHERE email = ?", (email,))
+    user = select_one("users", {"email": email})
     if not user or user["role"] != "participant" or not verify_password(body.password, user["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -169,39 +158,29 @@ def participant_login(body: ParticipantLoginRequest):
 
     membership = None
     if body.trip_code:
-        trip = fetch_one(
-            "SELECT * FROM trips WHERE trip_code = ?",
-            (body.trip_code.strip().upper(),),
-        )
+        trip = select_one("trips", {"trip_code": body.trip_code.strip().upper()})
         if not trip or not trip["is_active"]:
             raise HTTPException(status_code=404, detail="Trip code not found or inactive.")
-        membership = fetch_one(
-            "SELECT id, consent_given, selfie_verified FROM trip_participants WHERE trip_id = ? AND user_id = ?",
-            (trip["id"], user["id"]),
+        membership = select_one(
+            "trip_participants",
+            {"trip_id": trip["id"], "user_id": user["id"]},
+            columns="id, consent_given, selfie_verified",
         )
         if not membership:
             part_id = str(uuid.uuid4())
             ts = now_iso()
-            execute(
-                """
-                INSERT INTO trip_participants (
-                    id, trip_id, user_id, consent_given, consent_timestamp, consent_text, selfie_verified, joined_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    part_id,
-                    trip["id"],
-                    user["id"],
-                    _bool_val(False),
-                    None,
-                    "",
-                    _bool_val(False),
-                    ts,
-                ),
-            )
-            membership = fetch_one(
-                "SELECT id, consent_given, selfie_verified FROM trip_participants WHERE id = ?",
-                (part_id,),
+            membership = insert_row(
+                "trip_participants",
+                {
+                    "id": part_id,
+                    "trip_id": trip["id"],
+                    "user_id": user["id"],
+                    "consent_given": db_bool(False),
+                    "consent_timestamp": None,
+                    "consent_text": "",
+                    "selfie_verified": db_bool(False),
+                    "joined_at": ts,
+                },
             )
 
     token = create_access_token(user["id"], user["role"], user["email"])

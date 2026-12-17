@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AdminLayout } from '../components/AdminLayout';
 import { EmptyState } from '../components/EmptyState';
-import { api } from '../lib/api';
+import { api, resolveMediaUrl } from '../lib/api';
 import {
   Plus,
   UploadCloud,
@@ -229,6 +229,34 @@ export function AdminDashboardPage() {
                   </button>
                 </div>
               </div>
+
+              {trip.recent_photos?.length > 0 && (
+                <div className="mt-4 grid grid-cols-4 gap-2 sm:flex sm:items-center sm:gap-2.5">
+                  {trip.recent_photos.map((photo) => (
+                    <Link
+                      key={photo.id}
+                      to={`/admin/trips/${trip.id}/upload`}
+                      title={photo.original_filename}
+                      className="group relative aspect-[4/3] overflow-hidden rounded-xl border border-zinc-200 bg-zinc-100 sm:h-16 sm:w-24"
+                    >
+                      <img
+                        src={resolveMediaUrl(photo.signed_url)}
+                        alt={photo.original_filename}
+                        loading="lazy"
+                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                      />
+                    </Link>
+                  ))}
+                  {trip.photo_count > trip.recent_photos.length && (
+                    <Link
+                      to={`/admin/trips/${trip.id}/upload`}
+                      className="col-span-4 flex items-center justify-center rounded-xl border border-dashed border-zinc-300 bg-canvas px-3 py-2 text-xs font-medium text-ink-muted hover:border-accent hover:text-ink sm:h-16 sm:px-4"
+                    >
+                      +{trip.photo_count - trip.recent_photos.length} more
+                    </Link>
+                  )}
+                </div>
+              )}
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-100 pt-4">
                 <div className="flex flex-wrap items-center gap-2">

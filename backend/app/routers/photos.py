@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from PIL import Image, ImageOps
 
 from app.config import settings
-from app.db import execute, fetch_all, fetch_one, now_iso
+from app.db import db_bool, delete_rows, insert_row, now_iso, select_all, select_one
 from app.routers.trips import get_owned_trip_or_404
 from app.security import require_admin
 from app.storage import storage
@@ -41,10 +41,7 @@ def _serialize_photo(photo: dict) -> dict:
 @router.get("")
 def list_trip_photos(trip_id: str, admin: dict = Depends(require_admin)):
     get_owned_trip_or_404(trip_id, admin["id"])
-    rows = fetch_all(
-        "SELECT * FROM photos WHERE trip_id = ? ORDER BY uploaded_at DESC",
-        (trip_id,),
-    )
+    rows = select_all("photos", where={"trip_id": trip_id}, order_by="uploaded_at DESC")
     return {"photos": [_serialize_photo(r) for r in rows]}
 
 
@@ -106,29 +103,23 @@ async def upload_trip_photos(
         storage_path = f"trips/{trip_id}/{photo_id}{safe_ext}"
         storage.upload_bytes(storage_path, raw_bytes, mime_type)
 
-        ai_proc_val = False if settings.use_postgres else 0
-        execute(
-            """
-            INSERT INTO photos (
-                id, trip_id, storage_path, original_filename, mime_type,
-                size_bytes, width, height, ai_processed, faces_detected,
-                processing_error, uploaded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
-            """,
-            (
-                photo_id,
-                trip_id,
-                storage_path,
-                filename,
-                mime_type,
-                len(raw_bytes),
-                width,
-                height,
-                ai_proc_val,
-                now_iso(),
-            ),
+        row = insert_row(
+            "photos",
+            {
+                "id": photo_id,
+                "trip_id": trip_id,
+                "storage_path": storage_path,
+                "original_filename": filename,
+                "mime_type": mime_type,
+                "size_bytes": len(raw_bytes),
+                "width": width,
+                "height": height,
+                "ai_processed": db_bool(False),
+                "faces_detected": 0,
+                "processing_error": "",
+                "uploaded_at": now_iso(),
+            },
         )
-        row = fetch_one("SELECT * FROM photos WHERE id = ?", (photo_id,))
         uploaded_records.append(_serialize_photo(row))
 
     if not uploaded_records and skipped:
@@ -147,9 +138,9 @@ async def upload_trip_photos(
 @router.delete("/{photo_id}")
 def delete_trip_photo(trip_id: str, photo_id: str, admin: dict = Depends(require_admin)):
     get_owned_trip_or_404(trip_id, admin["id"])
-    photo = fetch_one("SELECT * FROM photos WHERE id = ? AND trip_id = ?", (photo_id, trip_id))
+    photo = select_one("photos", {"id": photo_id, "trip_id": trip_id})
     if not photo:
         raise HTTPException(status_code=404, detail="Photo not found.")
     storage.delete_file(photo["storage_path"])
-    execute("DELETE FROM photos WHERE id = ?", (photo_id,))
+    delete_rows("photos", where={"id": photo_id})
     return {"deleted": True}

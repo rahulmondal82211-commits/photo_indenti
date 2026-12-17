@@ -13,7 +13,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import settings
-from app.db import fetch_one
+from app.db import select_one
 
 ph = PasswordHasher()
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -117,9 +117,10 @@ async def get_current_user(
             detail="Authentication required.",
         )
     payload = decode_access_token(creds.credentials)
-    user = fetch_one(
-        "SELECT id, email, name, role, created_at FROM users WHERE id = ?",
-        (payload["sub"],),
+    user = select_one(
+        "users",
+        {"id": payload["sub"]},
+        columns="id, email, name, role, created_at",
     )
     if not user:
         raise HTTPException(

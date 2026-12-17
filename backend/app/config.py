@@ -32,7 +32,14 @@ class Settings:
     DEFAULT_ADMIN_NAME: str = os.getenv("DEFAULT_ADMIN_NAME", "Lead Photographer")
 
     DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
-    SUPABASE_URL: str = os.getenv("SUPABASE_URL", "").strip()
+    SUPABASE_URL: str = (
+        os.getenv("SUPABASE_URL", "")
+        .strip()
+        .rstrip("/")
+        .removesuffix("/rest/v1")
+        .rstrip("/")
+    )
+    SUPABASE_PUBLISHABLE_KEY: str = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
     SUPABASE_SERVICE_ROLE_KEY: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     SUPABASE_STORAGE_BUCKET: str = os.getenv("SUPABASE_STORAGE_BUCKET", "trippix-photos").strip()
 
@@ -51,6 +58,14 @@ class Settings:
     @property
     def use_postgres(self) -> bool:
         return bool(self.DATABASE_URL)
+
+    @property
+    def use_supabase_db(self) -> bool:
+        return not self.use_postgres and bool(self.SUPABASE_URL and self.SUPABASE_SERVICE_ROLE_KEY)
+
+    @property
+    def use_postgres_types(self) -> bool:
+        return self.use_postgres or self.use_supabase_db
 
     @property
     def use_supabase_storage(self) -> bool:

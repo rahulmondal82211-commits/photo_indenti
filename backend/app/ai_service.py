@@ -10,7 +10,15 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from app.config import settings
-from app.db import execute, fetch_all, fetch_one, now_iso
+from app.db import (
+    db_bool,
+    delete_rows,
+    insert_row,
+    now_iso,
+    select_all,
+    select_one,
+    update_rows,
+)
 from app.storage import storage
 
 
@@ -155,36 +163,47 @@ class FaceAIService:
         reset_existing_unreported: bool = False,
     ) -> dict:
         """Compare one verified participant's embedding against all indexed faces in a trip."""
-        trip = fetch_one(
-            "SELECT id, match_threshold, uncertain_threshold FROM trips WHERE id = ?",
-            (trip_id,),
+        trip = select_one(
+            "trips",
+            {"id": trip_id},
+            columns="id, match_threshold, uncertain_threshold",
         )
-        participant = fetch_one(
-            "SELECT id, selfie_verified, selfie_embedding_json FROM trip_participants WHERE id = ? AND trip_id = ?",
-            (participant_id, trip_id),
+        participant = select_one(
+            "trip_participants",
+            {"id": participant_id, "trip_id": trip_id},
+            columns="id, consent_given, selfie_verified, selfie_embedding_json",
         )
-        if not trip or not participant or not participant["selfie_embedding_json"]:
+        if (
+            not trip
+            or not participant
+            or not participant.get("consent_given")
+            or not participant.get("selfie_verified")
+            or not participant.get("selfie_embedding_json")
+        ):
             return {"matched_count": 0, "uncertain_count": 0}
 
         if reset_existing_unreported:
-            execute(
-                "DELETE FROM face_matches WHERE trip_id = ? AND participant_id = ? AND status != 'reported'",
-                (trip_id, participant_id),
+            delete_rows(
+                "face_matches",
+                where={"trip_id": trip_id, "participant_id": participant_id},
+                neq={"status": "reported"},
             )
 
         selfie_emb = json.loads(participant["selfie_embedding_json"])
         match_thr = float(trip["match_threshold"])
         uncertain_thr = float(trip["uncertain_threshold"])
 
-        faces = fetch_all(
-            "SELECT id, photo_id, embedding_json FROM photo_faces WHERE trip_id = ?",
-            (trip_id,),
+        faces = select_all(
+            "photo_faces",
+            where={"trip_id": trip_id},
+            columns="id, photo_id, embedding_json",
         )
 
         # Track existing manual decisions so we never overwrite reported/reviewed choices
-        existing_rows = fetch_all(
-            "SELECT id, photo_face_id, status, reviewed_by FROM face_matches WHERE trip_id = ? AND participant_id = ?",
-            (trip_id, participant_id),
+        existing_rows = select_all(
+            "face_matches",
+            where={"trip_id": trip_id, "participant_id": participant_id},
+            columns="id, photo_face_id, status, reviewed_by",
         )
         existing_by_face = {r["photo_face_id"]: r for r in existing_rows}
 
@@ -211,31 +230,28 @@ class FaceAIService:
                 new_status = "uncertain"
             else:
                 if existing:
-                    execute("DELETE FROM face_matches WHERE id = ?", (existing["id"],))
+                    delete_rows("face_matches", where={"id": existing["id"]})
                 continue
 
             if existing:
-                execute(
-                    "UPDATE face_matches SET similarity = ?, status = ? WHERE id = ?",
-                    (round(sim, 4), new_status, existing["id"]),
+                update_rows(
+                    "face_matches",
+                    {"similarity": round(sim, 4), "status": new_status},
+                    where={"id": existing["id"]},
                 )
             else:
-                execute(
-                    """
-                    INSERT INTO face_matches (
-                        id, trip_id, photo_id, photo_face_id, participant_id, similarity, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(uuid.uuid4()),
-                        trip_id,
-                        face["photo_id"],
-                        face["id"],
-                        participant_id,
-                        round(sim, 4),
-                        new_status,
-                        now_iso(),
-                    ),
+                insert_row(
+                    "face_matches",
+                    {
+                        "id": str(uuid.uuid4()),
+                        "trip_id": trip_id,
+                        "photo_id": face["photo_id"],
+                        "photo_face_id": face["id"],
+                        "participant_id": participant_id,
+                        "similarity": round(sim, 4),
+                        "status": new_status,
+                        "created_at": now_iso(),
+                    },
                 )
 
             if new_status == "matched":
@@ -250,25 +266,32 @@ class FaceAIService:
 
     def run_trip_processing(self, trip_id: str, reprocess_all: bool = False) -> dict:
         """Process uploaded trip photos for face detection + match against all verified participants."""
-        trip = fetch_one("SELECT * FROM trips WHERE id = ?", (trip_id,))
+        trip = select_one("trips", {"id": trip_id})
         if not trip:
             raise ValueError("Trip not found")
 
-        photos = fetch_all(
-            "SELECT * FROM photos WHERE trip_id = ? ORDER BY uploaded_at ASC",
-            (trip_id,),
-        )
+        photos = select_all("photos", where={"trip_id": trip_id}, order_by="uploaded_at ASC")
         total = len(photos)
         if total == 0:
-            execute(
-                "UPDATE trips SET ai_status = ?, ai_progress = ?, ai_message = ? WHERE id = ?",
-                ("completed", 100, "No photos to process yet.", trip_id),
+            update_rows(
+                "trips",
+                {
+                    "ai_status": "completed",
+                    "ai_progress": 100,
+                    "ai_message": "No photos to process yet.",
+                },
+                where={"id": trip_id},
             )
             return {"processed": 0, "faces_detected": 0}
 
-        execute(
-            "UPDATE trips SET ai_status = ?, ai_progress = ?, ai_message = ? WHERE id = ?",
-            ("processing", 0, f"Scanning {total} trip photo(s)...", trip_id),
+        update_rows(
+            "trips",
+            {
+                "ai_status": "processing",
+                "ai_progress": 0,
+                "ai_message": f"Scanning {total} trip photo(s)...",
+            },
+            where={"id": trip_id},
         )
 
         total_faces = 0
@@ -281,77 +304,86 @@ class FaceAIService:
                         raw_bytes = storage.download_bytes(photo["storage_path"])
                         detected_faces, orig_w, orig_h = self.detect_and_embed(raw_bytes)
 
-                        # Clear previous faces for this photo if reprocessing
-                        execute("DELETE FROM photo_faces WHERE photo_id = ?", (photo["id"],))
+                        delete_rows("photo_faces", where={"photo_id": photo["id"]})
                         for f in detected_faces:
-                            execute(
-                                """
-                                INSERT INTO photo_faces (
-                                    id, photo_id, trip_id, face_index, bbox_json, detection_score, embedding_json, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    str(uuid.uuid4()),
-                                    photo["id"],
-                                    trip_id,
-                                    f["face_index"],
-                                    json.dumps(f["bbox"]),
-                                    f["detection_score"],
-                                    json.dumps(f["embedding"]),
-                                    now_iso(),
-                                ),
+                            insert_row(
+                                "photo_faces",
+                                {
+                                    "id": str(uuid.uuid4()),
+                                    "photo_id": photo["id"],
+                                    "trip_id": trip_id,
+                                    "face_index": f["face_index"],
+                                    "bbox_json": json.dumps(f["bbox"]),
+                                    "detection_score": f["detection_score"],
+                                    "embedding_json": json.dumps(f["embedding"]),
+                                    "created_at": now_iso(),
+                                },
                             )
-                        execute(
-                            """
-                            UPDATE photos
-                            SET width = ?, height = ?, ai_processed = ?, faces_detected = ?, processing_error = ''
-                            WHERE id = ?
-                            """,
-                            (orig_w, orig_h, 1 if not _is_pg() else True, len(detected_faces), photo["id"]),
+                        update_rows(
+                            "photos",
+                            {
+                                "width": orig_w,
+                                "height": orig_h,
+                                "ai_processed": db_bool(True),
+                                "faces_detected": len(detected_faces),
+                                "processing_error": "",
+                            },
+                            where={"id": photo["id"]},
                         )
                         total_faces += len(detected_faces)
                     except Exception as exc:
-                        execute(
-                            "UPDATE photos SET ai_processed = ?, processing_error = ? WHERE id = ?",
-                            (1 if not _is_pg() else True, str(exc)[:300], photo["id"]),
+                        update_rows(
+                            "photos",
+                            {
+                                "ai_processed": db_bool(True),
+                                "processing_error": str(exc)[:300],
+                            },
+                            where={"id": photo["id"]},
                         )
 
                 pct = int(round((idx / total) * 85))
-                execute(
-                    "UPDATE trips SET ai_progress = ?, ai_message = ? WHERE id = ?",
-                    (pct, f"Detected faces in {idx}/{total} photo(s)...", trip_id),
+                update_rows(
+                    "trips",
+                    {
+                        "ai_progress": pct,
+                        "ai_message": f"Detected faces in {idx}/{total} photo(s)...",
+                    },
+                    where={"id": trip_id},
                 )
 
-            # Match all verified participants in this trip
-            participants = fetch_all(
-                "SELECT id FROM trip_participants WHERE trip_id = ? AND selfie_verified = ?",
-                (trip_id, True if _is_pg() else 1),
+            # Match only consenting, selfie-verified participants in this trip
+            participants = select_all(
+                "trip_participants",
+                where={
+                    "trip_id": trip_id,
+                    "consent_given": db_bool(True),
+                    "selfie_verified": db_bool(True),
+                },
+                columns="id",
             )
             for p in participants:
                 self.match_participant_against_trip(trip_id, p["id"])
 
-            execute(
-                "UPDATE trips SET ai_status = ?, ai_progress = ?, ai_message = ? WHERE id = ?",
-                (
-                    "completed",
-                    100,
-                    f"Completed: {total} photo(s) scanned, {total_faces} face(s) indexed.",
-                    trip_id,
-                ),
+            update_rows(
+                "trips",
+                {
+                    "ai_status": "completed",
+                    "ai_progress": 100,
+                    "ai_message": f"Completed: {total} photo(s) scanned, {total_faces} face(s) indexed.",
+                },
+                where={"id": trip_id},
             )
             return {"processed": total, "faces_detected": total_faces}
         except Exception as exc:
-            execute(
-                "UPDATE trips SET ai_status = ?, ai_message = ? WHERE id = ?",
-                ("failed", f"Processing failed: {exc}", trip_id),
+            update_rows(
+                "trips",
+                {
+                    "ai_status": "failed",
+                    "ai_message": f"Processing failed: {exc}",
+                },
+                where={"id": trip_id},
             )
             raise
-
-
-def _is_pg() -> bool:
-    from app.config import settings as cfg
-
-    return cfg.use_postgres
 
 
 ai_service = FaceAIService()

@@ -1,5 +1,9 @@
--- TripPix PostgreSQL / Supabase Schema
--- Run this in your Supabase SQL Editor when deploying with Supabase PostgreSQL.
+-- TripPix PostgreSQL / Supabase Schema + Row Level Security (RLS)
+-- Execute this entire script in your Supabase SQL Editor.
+
+-- ============================================================================
+-- 1. Core Tables (Primary Keys, Foreign Keys, Relationships)
+-- ============================================================================
 
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
@@ -92,6 +96,10 @@ CREATE TABLE IF NOT EXISTS privacy_requests (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- ============================================================================
+-- 2. Indexes
+-- ============================================================================
+
 CREATE INDEX IF NOT EXISTS idx_trips_code ON trips(trip_code);
 CREATE INDEX IF NOT EXISTS idx_photos_trip ON photos(trip_id);
 CREATE INDEX IF NOT EXISTS idx_photo_faces_trip ON photo_faces(trip_id);
@@ -101,7 +109,77 @@ CREATE INDEX IF NOT EXISTS idx_participants_user ON trip_participants(user_id);
 CREATE INDEX IF NOT EXISTS idx_face_matches_participant ON face_matches(participant_id);
 CREATE INDEX IF NOT EXISTS idx_face_matches_trip_status ON face_matches(trip_id, status);
 
--- Private Supabase Storage Bucket Setup (run once or let backend service role create it):
--- INSERT INTO storage.buckets (id, name, public)
--- VALUES ('trippix-photos', 'trippix-photos', false)
--- ON CONFLICT (id) DO NOTHING;
+-- ============================================================================
+-- 3. Row Level Security (RLS)
+--    All privileged operations run through the FastAPI backend (postgres /
+--    service_role). Enabling RLS blocks direct unauthenticated or client-side
+--    PostgREST access to password hashes, facial embeddings, and private photos.
+-- ============================================================================
+
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trips ENABLE ROW LEVEL SECURITY;
+ALTER TABLE photos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE photo_faces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trip_participants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE face_matches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE privacy_requests ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "service_role_all_users" ON users;
+CREATE POLICY "service_role_all_users" ON users
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "service_role_all_trips" ON trips;
+CREATE POLICY "service_role_all_trips" ON trips
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "service_role_all_photos" ON photos;
+CREATE POLICY "service_role_all_photos" ON photos
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "service_role_all_photo_faces" ON photo_faces;
+CREATE POLICY "service_role_all_photo_faces" ON photo_faces
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "service_role_all_trip_participants" ON trip_participants;
+CREATE POLICY "service_role_all_trip_participants" ON trip_participants
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "service_role_all_face_matches" ON face_matches;
+CREATE POLICY "service_role_all_face_matches" ON face_matches
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "service_role_all_privacy_requests" ON privacy_requests;
+CREATE POLICY "service_role_all_privacy_requests" ON privacy_requests
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+-- ============================================================================
+-- 4. Existing Private Supabase Storage Bucket ('trippix-photos') & RLS Policies
+--    Uses the existing 'trippix-photos' bucket (never creates a duplicate).
+-- ============================================================================
+
+UPDATE storage.buckets
+SET public = false
+WHERE id = 'trippix-photos';
+
+DROP POLICY IF EXISTS "service_role_trippix_storage" ON storage.objects;
+DROP POLICY IF EXISTS "service_role_trippix_storage_select" ON storage.objects;
+DROP POLICY IF EXISTS "service_role_trippix_storage_insert" ON storage.objects;
+DROP POLICY IF EXISTS "service_role_trippix_storage_update" ON storage.objects;
+DROP POLICY IF EXISTS "service_role_trippix_storage_delete" ON storage.objects;
+
+CREATE POLICY "service_role_trippix_storage_select" ON storage.objects
+    FOR SELECT TO service_role
+    USING (bucket_id = 'trippix-photos');
+
+CREATE POLICY "service_role_trippix_storage_insert" ON storage.objects
+    FOR INSERT TO service_role
+    WITH CHECK (bucket_id = 'trippix-photos');
+
+CREATE POLICY "service_role_trippix_storage_update" ON storage.objects
+    FOR UPDATE TO service_role
+    USING (bucket_id = 'trippix-photos')
+    WITH CHECK (bucket_id = 'trippix-photos');
+
+CREATE POLICY "service_role_trippix_storage_delete" ON storage.objects
+    FOR DELETE TO service_role
+    USING (bucket_id = 'trippix-photos');

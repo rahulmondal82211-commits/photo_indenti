@@ -3,8 +3,16 @@ import string
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.config import settings
-from app.db import execute, fetch_all, fetch_one, now_iso
+from app.db import (
+    db_bool,
+    delete_rows,
+    get_trip_counts,
+    insert_row,
+    now_iso,
+    select_all,
+    select_one,
+    update_rows,
+)
 from app.schemas import CreateTripRequest, UpdateTripRequest
 from app.security import require_admin
 from app.storage import storage
@@ -17,25 +25,33 @@ def _generate_trip_code() -> str:
     for _ in range(10):
         suffix = "".join(secrets.choice(alphabet) for _ in range(5))
         code = f"TRIP-{suffix}"
-        if not fetch_one("SELECT id FROM trips WHERE trip_code = ?", (code,)):
+        if not select_one("trips", {"trip_code": code}, columns="id"):
             return code
     return f"TRIP-{uuid.uuid4().hex[:6].upper()}"
 
 
 def _enrich_trip(trip: dict) -> dict:
-    trip_id = trip["id"]
-    photo_row = fetch_one(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(faces_detected), 0) AS faces FROM photos WHERE trip_id = ?",
-        (trip_id,),
+    counts = get_trip_counts(trip["id"])
+    recent_rows = select_all(
+        "photos",
+        where={"trip_id": trip["id"]},
+        columns="id, storage_path, original_filename, faces_detected",
+        order_by="uploaded_at DESC",
+        limit=4,
     )
-    part_row = fetch_one(
-        "SELECT COUNT(*) AS cnt FROM trip_participants WHERE trip_id = ?",
-        (trip_id,),
-    )
-    uncertain_row = fetch_one(
-        "SELECT COUNT(*) AS cnt FROM face_matches WHERE trip_id = ? AND status IN ('uncertain', 'reported')",
-        (trip_id,),
-    )
+    recent_photos = [
+        {
+            "id": p["id"],
+            "original_filename": p["original_filename"],
+            "faces_detected": int(p["faces_detected"] or 0),
+            "signed_url": storage.get_signed_url(
+                p["storage_path"],
+                p["original_filename"],
+                download=False,
+            ),
+        }
+        for p in recent_rows
+    ]
     return {
         "id": trip["id"],
         "admin_id": trip["admin_id"],
@@ -52,15 +68,13 @@ def _enrich_trip(trip: dict) -> dict:
         "ai_progress": int(trip["ai_progress"]),
         "ai_message": trip["ai_message"] or "",
         "created_at": trip["created_at"],
-        "photo_count": int(photo_row["cnt"]) if photo_row else 0,
-        "faces_count": int(photo_row["faces"]) if photo_row else 0,
-        "participant_count": int(part_row["cnt"]) if part_row else 0,
-        "uncertain_count": int(uncertain_row["cnt"]) if uncertain_row else 0,
+        "recent_photos": recent_photos,
+        **counts,
     }
 
 
 def get_owned_trip_or_404(trip_id: str, admin_id: str) -> dict:
-    trip = fetch_one("SELECT * FROM trips WHERE id = ? AND admin_id = ?", (trip_id, admin_id))
+    trip = select_one("trips", {"id": trip_id, "admin_id": admin_id})
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
     return trip
@@ -68,13 +82,10 @@ def get_owned_trip_or_404(trip_id: str, admin_id: str) -> dict:
 
 @router.get("/api/trips/code/{trip_code}")
 def lookup_trip_by_code(trip_code: str):
-    trip = fetch_one(
-        "SELECT * FROM trips WHERE trip_code = ?",
-        (trip_code.strip().upper(),),
-    )
+    trip = select_one("trips", {"trip_code": trip_code.strip().upper()})
     if not trip or not trip["is_active"]:
         raise HTTPException(status_code=404, detail="No active trip found for that invite code.")
-    photo_row = fetch_one("SELECT COUNT(*) AS cnt FROM photos WHERE trip_id = ?", (trip["id"],))
+    counts = get_trip_counts(trip["id"])
     return {
         "trip": {
             "id": trip["id"],
@@ -84,17 +95,14 @@ def lookup_trip_by_code(trip_code: str):
             "end_date": trip["end_date"] or "",
             "description": trip["description"] or "",
             "trip_code": trip["trip_code"],
-            "photo_count": int(photo_row["cnt"]) if photo_row else 0,
+            "photo_count": counts["photo_count"],
         }
     }
 
 
 @router.get("/api/admin/trips")
 def list_admin_trips(admin: dict = Depends(require_admin)):
-    rows = fetch_all(
-        "SELECT * FROM trips WHERE admin_id = ? ORDER BY created_at DESC",
-        (admin["id"],),
-    )
+    rows = select_all("trips", where={"admin_id": admin["id"]}, order_by="created_at DESC")
     return {"trips": [_enrich_trip(r) for r in rows]}
 
 
@@ -108,32 +116,26 @@ def create_trip(body: CreateTripRequest, admin: dict = Depends(require_admin)):
 
     trip_id = str(uuid.uuid4())
     trip_code = _generate_trip_code()
-    active_val = True if settings.use_postgres else 1
-
-    execute(
-        """
-        INSERT INTO trips (
-            id, admin_id, title, destination, start_date, end_date, description,
-            trip_code, is_active, match_threshold, uncertain_threshold,
-            ai_status, ai_progress, ai_message, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', 0, '', ?)
-        """,
-        (
-            trip_id,
-            admin["id"],
-            body.title.strip(),
-            body.destination.strip(),
-            body.start_date.strip(),
-            body.end_date.strip(),
-            body.description.strip(),
-            trip_code,
-            active_val,
-            float(body.match_threshold),
-            float(body.uncertain_threshold),
-            now_iso(),
-        ),
+    trip = insert_row(
+        "trips",
+        {
+            "id": trip_id,
+            "admin_id": admin["id"],
+            "title": body.title.strip(),
+            "destination": body.destination.strip(),
+            "start_date": body.start_date.strip(),
+            "end_date": body.end_date.strip(),
+            "description": body.description.strip(),
+            "trip_code": trip_code,
+            "is_active": db_bool(True),
+            "match_threshold": float(body.match_threshold),
+            "uncertain_threshold": float(body.uncertain_threshold),
+            "ai_status": "idle",
+            "ai_progress": 0,
+            "ai_message": "",
+            "created_at": now_iso(),
+        },
     )
-    trip = fetch_one("SELECT * FROM trips WHERE id = ?", (trip_id,))
     return {"trip": _enrich_trip(trip)}
 
 
@@ -160,28 +162,23 @@ def update_trip(trip_id: str, body: UpdateTripRequest, admin: dict = Depends(req
 
     is_active = trip["is_active"]
     if body.is_active is not None:
-        is_active = body.is_active if settings.use_postgres else (1 if body.is_active else 0)
+        is_active = db_bool(body.is_active)
 
-    execute(
-        """
-        UPDATE trips
-        SET title = ?, destination = ?, start_date = ?, end_date = ?, description = ?,
-            is_active = ?, match_threshold = ?, uncertain_threshold = ?
-        WHERE id = ?
-        """,
-        (
-            body.title.strip() if body.title is not None else trip["title"],
-            body.destination.strip() if body.destination is not None else trip["destination"],
-            body.start_date.strip() if body.start_date is not None else trip["start_date"],
-            body.end_date.strip() if body.end_date is not None else trip["end_date"],
-            body.description.strip() if body.description is not None else trip["description"],
-            is_active,
-            new_match,
-            new_uncertain,
-            trip_id,
-        ),
+    update_rows(
+        "trips",
+        {
+            "title": body.title.strip() if body.title is not None else trip["title"],
+            "destination": body.destination.strip() if body.destination is not None else trip["destination"],
+            "start_date": body.start_date.strip() if body.start_date is not None else trip["start_date"],
+            "end_date": body.end_date.strip() if body.end_date is not None else trip["end_date"],
+            "description": body.description.strip() if body.description is not None else trip["description"],
+            "is_active": is_active,
+            "match_threshold": new_match,
+            "uncertain_threshold": new_uncertain,
+        },
+        where={"id": trip_id},
     )
-    updated = fetch_one("SELECT * FROM trips WHERE id = ?", (trip_id,))
+    updated = select_one("trips", {"id": trip_id})
     return {"trip": _enrich_trip(updated)}
 
 
@@ -189,16 +186,16 @@ def update_trip(trip_id: str, body: UpdateTripRequest, admin: dict = Depends(req
 def regenerate_code(trip_id: str, admin: dict = Depends(require_admin)):
     get_owned_trip_or_404(trip_id, admin["id"])
     new_code = _generate_trip_code()
-    execute("UPDATE trips SET trip_code = ? WHERE id = ?", (new_code, trip_id))
-    updated = fetch_one("SELECT * FROM trips WHERE id = ?", (trip_id,))
+    update_rows("trips", {"trip_code": new_code}, where={"id": trip_id})
+    updated = select_one("trips", {"id": trip_id})
     return {"trip": _enrich_trip(updated)}
 
 
 @router.delete("/api/admin/trips/{trip_id}")
 def delete_trip(trip_id: str, admin: dict = Depends(require_admin)):
     get_owned_trip_or_404(trip_id, admin["id"])
-    photos = fetch_all("SELECT storage_path FROM photos WHERE trip_id = ?", (trip_id,))
+    photos = select_all("photos", where={"trip_id": trip_id}, columns="storage_path")
     for p in photos:
         storage.delete_file(p["storage_path"])
-    execute("DELETE FROM trips WHERE id = ?", (trip_id,))
+    delete_rows("trips", where={"id": trip_id})
     return {"deleted": True}

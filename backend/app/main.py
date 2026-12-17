@@ -43,9 +43,14 @@ app.include_router(participant.router)
 
 @app.get("/api/health")
 def health_check():
+    db_mode = (
+        "postgresql"
+        if settings.use_postgres
+        else ("supabase" if settings.use_supabase_db else "sqlite")
+    )
     return {
         "status": "ok",
-        "database": "postgresql" if settings.use_postgres else "sqlite",
+        "database": db_mode,
         "storage": "supabase" if settings.use_supabase_storage else "local-signed",
         "yunet_ready": settings.YUNET_MODEL_PATH.exists(),
         "sface_ready": settings.SFACE_MODEL_PATH.exists(),

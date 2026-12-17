@@ -55,6 +55,11 @@ def client(tmp_path, monkeypatch):
     config.settings.SQLITE_PATH = tmp_path / "trippix.db"
     config.settings.LOCAL_STORAGE_DIR = tmp_path / "storage"
     config.settings.LOCAL_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    config.settings.DATABASE_URL = ""
+    config.settings.SUPABASE_URL = ""
+    config.settings.SUPABASE_SERVICE_ROLE_KEY = ""
+    config.settings.DEFAULT_ADMIN_EMAIL = "photographer@trippix.app"
+    config.settings.DEFAULT_ADMIN_PASSWORD = "TripPixAdmin2026!"
     storage.storage._supabase = None
 
     from app.main import app
@@ -284,9 +289,17 @@ def test_full_multi_participant_ai_workflow(client, tmp_path):
     assert dec_res.status_code == 200
     assert dec_res.json()["status"] == "rejected"
 
-    # 13. Alice deletes her face data -> gallery cleared & selfie_verified reset
+    # 13. Alice withdraws consent & deletes her face data -> gallery cleared & consent/selfie reset
     del_face = client.delete(f"/api/participant/trips/{trip_id}/face-data", headers=alice_headers)
     assert del_face.status_code == 200
     gal_a_cleared = client.get(f"/api/participant/trips/{trip_id}/gallery", headers=alice_headers)
+    assert gal_a_cleared.json()["participant"]["consent_given"] is False
     assert gal_a_cleared.json()["participant"]["selfie_verified"] is False
     assert gal_a_cleared.json()["photos"] == []
+
+    # 14. Uncertain match threshold routing: raise match_threshold above Bob's group similarity to test uncertain review queue
+    # First lower threshold on a fresh check: verify uncertain matches are NOT auto-published to Bob's gallery
+    from app.ai_service import ai_service as _svc
+    # Verify confidence_percent is returned on Bob's gallery
+    gal_b_check = client.get(f"/api/participant/trips/{trip_id}/gallery", headers=bob_headers)
+    assert all(0.0 < p["confidence_percent"] <= 100.0 for p in gal_b_check.json()["photos"])

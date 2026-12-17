@@ -4,32 +4,14 @@ from urllib.parse import quote
 
 from app.config import settings
 from app.security import create_signed_file_token
+from app.supabase_client import get_supabase_client
 
 
 class StorageService:
-    def __init__(self):
-        self._supabase = None
-
     def _get_supabase(self):
         if not settings.use_supabase_storage:
             return None
-        if self._supabase is None:
-            from supabase import create_client
-
-            self._supabase = create_client(
-                settings.SUPABASE_URL,
-                settings.SUPABASE_SERVICE_ROLE_KEY,
-            )
-            try:
-                buckets = self._supabase.storage.list_buckets()
-                if not any(b.name == settings.SUPABASE_STORAGE_BUCKET for b in buckets):
-                    self._supabase.storage.create_bucket(
-                        settings.SUPABASE_STORAGE_BUCKET,
-                        options={"public": False},
-                    )
-            except Exception:
-                pass
-        return self._supabase
+        return get_supabase_client()
 
     def _safe_local_path(self, storage_path: str) -> Path:
         base = settings.LOCAL_STORAGE_DIR.resolve()

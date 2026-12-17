@@ -9,7 +9,17 @@ from fastapi.responses import StreamingResponse
 
 from app.ai_service import ai_service
 from app.config import settings
-from app.db import execute, fetch_all, fetch_one, now_iso
+from app.db import (
+    db_bool,
+    delete_rows,
+    get_participant_matched_photos,
+    get_participant_trips,
+    insert_row,
+    now_iso,
+    select_all,
+    select_one,
+    update_rows,
+)
 from app.routers.auth import CONSENT_POLICY_TEXT
 from app.schemas import JoinTripRequest, ReportMatchRequest, ZipDownloadRequest
 from app.security import require_participant
@@ -21,48 +31,18 @@ ALLOWED_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
-def _bool_val(v: bool):
-    return v if settings.use_postgres else (1 if v else 0)
-
-
 def _get_membership_or_404(trip_id: str, user_id: str) -> tuple[dict, dict]:
-    trip = fetch_one("SELECT * FROM trips WHERE id = ?", (trip_id,))
+    trip = select_one("trips", {"id": trip_id})
     if not trip or not trip["is_active"]:
         raise HTTPException(status_code=404, detail="Trip not found or inactive.")
-    part = fetch_one(
-        "SELECT * FROM trip_participants WHERE trip_id = ? AND user_id = ?",
-        (trip_id, user_id),
-    )
+    part = select_one("trip_participants", {"trip_id": trip_id, "user_id": user_id})
     if not part:
         raise HTTPException(status_code=403, detail="You are not a registered participant of this trip.")
     return trip, part
 
 
 def _get_matched_photos_for_participant(trip_id: str, participant_id: str) -> list[dict]:
-    rows = fetch_all(
-        """
-        SELECT
-            p.id,
-            p.trip_id,
-            p.storage_path,
-            p.original_filename,
-            p.mime_type,
-            p.size_bytes,
-            p.width,
-            p.height,
-            p.faces_detected,
-            p.uploaded_at,
-            MAX(fm.similarity) AS similarity
-        FROM face_matches fm
-        JOIN photos p ON p.id = fm.photo_id
-        WHERE fm.trip_id = ? AND fm.participant_id = ? AND fm.status = 'matched'
-        GROUP BY
-            p.id, p.trip_id, p.storage_path, p.original_filename, p.mime_type,
-            p.size_bytes, p.width, p.height, p.faces_detected, p.uploaded_at
-        ORDER BY p.uploaded_at DESC
-        """,
-        (trip_id, participant_id),
-    )
+    rows = get_participant_matched_photos(trip_id, participant_id)
     return [
         {
             "id": r["id"],
@@ -75,6 +55,7 @@ def _get_matched_photos_for_participant(trip_id: str, participant_id: str) -> li
             "faces_detected": int(r["faces_detected"] or 0),
             "uploaded_at": r["uploaded_at"],
             "similarity": float(r["similarity"] or 0.0),
+            "confidence_percent": round(max(0.0, min(1.0, float(r["similarity"] or 0.0))) * 100, 1),
             "signed_url": storage.get_signed_url(
                 r["storage_path"],
                 r["original_filename"],
@@ -92,45 +73,7 @@ def _get_matched_photos_for_participant(trip_id: str, participant_id: str) -> li
 
 @router.get("/trips")
 def list_my_trips(user: dict = Depends(require_participant)):
-    rows = fetch_all(
-        """
-        SELECT
-            t.id,
-            t.title,
-            t.destination,
-            t.start_date,
-            t.end_date,
-            t.description,
-            t.trip_code,
-            tp.id AS participant_id,
-            tp.consent_given,
-            tp.selfie_verified,
-            tp.joined_at
-        FROM trip_participants tp
-        JOIN trips t ON t.id = tp.trip_id
-        WHERE tp.user_id = ? AND t.is_active = ?
-        ORDER BY tp.joined_at DESC
-        """,
-        (user["id"], _bool_val(True)),
-    )
-    return {
-        "trips": [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "destination": r["destination"] or "",
-                "start_date": r["start_date"] or "",
-                "end_date": r["end_date"] or "",
-                "description": r["description"] or "",
-                "trip_code": r["trip_code"],
-                "participant_id": r["participant_id"],
-                "consent_given": bool(r["consent_given"]),
-                "selfie_verified": bool(r["selfie_verified"]),
-                "joined_at": r["joined_at"],
-            }
-            for r in rows
-        ]
-    }
+    return {"trips": get_participant_trips(user["id"])}
 
 
 @router.post("/join-trip")
@@ -141,42 +84,37 @@ def join_trip(body: JoinTripRequest, user: dict = Depends(require_participant)):
             detail="Explicit biometric consent is required to join a trip.",
         )
 
-    trip = fetch_one(
-        "SELECT * FROM trips WHERE trip_code = ?",
-        (body.trip_code.strip().upper(),),
-    )
+    trip = select_one("trips", {"trip_code": body.trip_code.strip().upper()})
     if not trip or not trip["is_active"]:
         raise HTTPException(status_code=404, detail="Trip code not found or inactive.")
 
-    existing = fetch_one(
-        "SELECT * FROM trip_participants WHERE trip_id = ? AND user_id = ?",
-        (trip["id"], user["id"]),
-    )
+    existing = select_one("trip_participants", {"trip_id": trip["id"], "user_id": user["id"]})
     ts = now_iso()
     if existing:
-        execute(
-            "UPDATE trip_participants SET consent_given = ?, consent_timestamp = ?, consent_text = ? WHERE id = ?",
-            (_bool_val(True), ts, CONSENT_POLICY_TEXT, existing["id"]),
+        update_rows(
+            "trip_participants",
+            {
+                "consent_given": db_bool(True),
+                "consent_timestamp": ts,
+                "consent_text": CONSENT_POLICY_TEXT,
+            },
+            where={"id": existing["id"]},
         )
         part_id = existing["id"]
     else:
         part_id = str(uuid.uuid4())
-        execute(
-            """
-            INSERT INTO trip_participants (
-                id, trip_id, user_id, consent_given, consent_timestamp, consent_text, selfie_verified, joined_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                part_id,
-                trip["id"],
-                user["id"],
-                _bool_val(True),
-                ts,
-                CONSENT_POLICY_TEXT,
-                _bool_val(False),
-                ts,
-            ),
+        insert_row(
+            "trip_participants",
+            {
+                "id": part_id,
+                "trip_id": trip["id"],
+                "user_id": user["id"],
+                "consent_given": db_bool(True),
+                "consent_timestamp": ts,
+                "consent_text": CONSENT_POLICY_TEXT,
+                "selfie_verified": db_bool(False),
+                "joined_at": ts,
+            },
         )
 
     return {
@@ -218,33 +156,22 @@ async def upload_selfie(
         )
 
     try:
-        # Processed purely in-memory; raw selfie image is NEVER written to storage!
         embedding = ai_service.extract_selfie_embedding(raw_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
     ts = now_iso()
-    # If updating selfie, reset non-reported/non-manually-rejected matches and re-evaluate
-    execute(
-        """
-        UPDATE trip_participants
-        SET consent_given = ?,
-            consent_timestamp = COALESCE(consent_timestamp, ?),
-            consent_text = CASE WHEN consent_text = '' THEN ? ELSE consent_text END,
-            selfie_verified = ?,
-            selfie_embedding_json = ?,
-            selfie_updated_at = ?
-        WHERE id = ?
-        """,
-        (
-            _bool_val(True),
-            ts,
-            CONSENT_POLICY_TEXT,
-            _bool_val(True),
-            json.dumps(embedding),
-            ts,
-            part["id"],
-        ),
+    update_rows(
+        "trip_participants",
+        {
+            "consent_given": db_bool(True),
+            "consent_timestamp": part.get("consent_timestamp") or ts,
+            "consent_text": part.get("consent_text") or CONSENT_POLICY_TEXT,
+            "selfie_verified": db_bool(True),
+            "selfie_embedding_json": json.dumps(embedding),
+            "selfie_updated_at": ts,
+        },
+        where={"id": part["id"]},
     )
 
     stats = ai_service.match_participant_against_trip(
@@ -317,13 +244,15 @@ def report_incorrect_match(
     user: dict = Depends(require_participant),
 ):
     _, part = _get_membership_or_404(trip_id, user["id"])
-    updated = execute(
-        """
-        UPDATE face_matches
-        SET status = 'reported', report_reason = ?
-        WHERE trip_id = ? AND photo_id = ? AND participant_id = ? AND status = 'matched'
-        """,
-        (body.reason.strip()[:300], trip_id, photo_id, part["id"]),
+    updated = update_rows(
+        "face_matches",
+        {"status": "reported", "report_reason": body.reason.strip()[:300]},
+        where={
+            "trip_id": trip_id,
+            "photo_id": photo_id,
+            "participant_id": part["id"],
+            "status": "matched",
+        },
     )
     if updated == 0:
         raise HTTPException(status_code=404, detail="Matched photo not found in your gallery.")
@@ -366,10 +295,7 @@ def download_zip(
     else:
         target_ids = [p["id"] for p in matched]
 
-    rows = fetch_all(
-        "SELECT id, storage_path, original_filename FROM photos WHERE trip_id = ?",
-        (trip_id,),
-    )
+    rows = select_all("photos", where={"trip_id": trip_id}, columns="id, storage_path, original_filename")
     by_id = {r["id"]: r for r in rows}
 
     buf = io.BytesIO()
@@ -404,27 +330,44 @@ def download_zip(
 @router.delete("/trips/{trip_id}/face-data")
 def delete_face_data(trip_id: str, user: dict = Depends(require_participant)):
     _, part = _get_membership_or_404(trip_id, user["id"])
-    execute(
-        """
-        UPDATE trip_participants
-        SET selfie_verified = ?, selfie_embedding_json = NULL, selfie_updated_at = NULL
-        WHERE id = ?
-        """,
-        (_bool_val(False), part["id"]),
+    update_rows(
+        "trip_participants",
+        {
+            "consent_given": db_bool(False),
+            "consent_timestamp": None,
+            "selfie_verified": db_bool(False),
+            "selfie_embedding_json": None,
+            "selfie_updated_at": None,
+        },
+        where={"id": part["id"]},
     )
-    execute("DELETE FROM face_matches WHERE participant_id = ?", (part["id"],))
-    execute(
-        "INSERT INTO privacy_requests (id, user_id, trip_id, request_type, status, created_at) VALUES (?, ?, ?, 'delete_face_data', 'completed', ?)",
-        (str(uuid.uuid4()), user["id"], trip_id, now_iso()),
+    delete_rows("face_matches", where={"participant_id": part["id"]})
+    insert_row(
+        "privacy_requests",
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "trip_id": trip_id,
+            "request_type": "delete_face_data",
+            "status": "completed",
+            "created_at": now_iso(),
+        },
     )
     return {"deleted": True}
 
 
 @router.delete("/account")
 def delete_participant_account(user: dict = Depends(require_participant)):
-    execute(
-        "INSERT INTO privacy_requests (id, user_id, trip_id, request_type, status, created_at) VALUES (?, ?, NULL, 'delete_account', 'completed', ?)",
-        (str(uuid.uuid4()), user["id"], now_iso()),
+    insert_row(
+        "privacy_requests",
+        {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "trip_id": None,
+            "request_type": "delete_account",
+            "status": "completed",
+            "created_at": now_iso(),
+        },
     )
-    execute("DELETE FROM users WHERE id = ?", (user["id"],))
+    delete_rows("users", where={"id": user["id"]})
     return {"deleted": True}

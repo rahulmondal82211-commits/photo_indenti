@@ -88,8 +88,9 @@ Copy `.env.example` to `.env` (at project root or `backend/.env`):
 | `DEFAULT_ADMIN_EMAIL` | Seeded photographer login email | `photographer@trippix.app` |
 | `DEFAULT_ADMIN_PASSWORD` | Seeded photographer password | `TripPixAdmin2026!` |
 | `DATABASE_URL` | Supabase PostgreSQL connection URI | Empty (uses SQLite) |
-| `SUPABASE_URL` | Supabase project URL | Empty (uses local signed storage) |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (server-side only) | Empty |
+| `SUPABASE_URL` | Supabase project URL (`https://<ref>.supabase.co`) | Empty (uses local signed storage) |
+| `SUPABASE_PUBLISHABLE_KEY` | Supabase publishable client key (`sb_publishable_...`) | Empty |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase secret / service role key (server-side only) | Empty |
 | `SUPABASE_STORAGE_BUCKET` | Private Supabase Storage bucket name | `trippix-photos` |
 | `AI_DEFAULT_MATCH_THRESHOLD` | Cosine similarity auto-match threshold | `0.38` |
 | `AI_DEFAULT_UNCERTAIN_THRESHOLD` | Cosine similarity manual-review threshold | `0.28` |
@@ -103,9 +104,13 @@ Frontend production env (`frontend/.env`):
 ## Supabase Setup (Production)
 
 1. Create a Supabase project.
-2. Open the **SQL Editor** and execute `supabase/schema.sql`.
-3. Create a **private** Storage bucket named `trippix-photos` (or let the backend service role create it on startup).
-4. Set `DATABASE_URL`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` in your backend environment.
+2. Open the **SQL Editor** and execute `supabase/schema.sql` (creates all tables, indexes, Row Level Security policies, and the private `trippix-photos` bucket).
+3. Set `DATABASE_URL`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` in `.env` (server-side only).
+4. Verify connectivity before starting the server:
+   ```powershell
+   cd backend
+   .\.venv\Scripts\python.exe check_supabase.py
+   ```
 
 ---
 
