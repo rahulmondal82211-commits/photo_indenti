@@ -6,6 +6,7 @@ import { api, resolveMediaUrl } from '../lib/api';
 import {
   Images,
   Download,
+  FileArchive,
   ScanFace,
   Eye,
   AlertCircle,
@@ -13,7 +14,10 @@ import {
   Flag,
   Trash2,
   ShieldCheck,
+  Calendar,
 } from 'lucide-react';
+
+const PAGE_SIZE = 12;
 
 export function PersonalGalleryPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -22,6 +26,9 @@ export function PersonalGalleryPage() {
   const [galleryData, setGalleryData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [galleryLoading, setGalleryLoading] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+
+  const [downloadState, setDownloadState] = useState(null); // { label, percent }
   const [error, setError] = useState('');
   const [actionMsg, setActionMsg] = useState('');
 
@@ -48,6 +55,7 @@ export function PersonalGalleryPage() {
   const loadGallery = async (tripId) => {
     if (!tripId) return;
     setGalleryLoading(true);
+    setVisibleCount(PAGE_SIZE);
     setError('');
     try {
       const res = await api.getPersonalGallery(tripId);
@@ -64,6 +72,47 @@ export function PersonalGalleryPage() {
       loadGallery(selectedTripId);
     }
   }, [selectedTripId]);
+
+  const handleDownloadAll = async () => {
+    if (!selectedTripId || photos.length === 0) return;
+    setError('');
+    setDownloadState({ label: `Preparing ZIP (${photos.length} photos)...`, percent: 0 });
+    try {
+      const blob = await api.downloadZipBlob(selectedTripId, null, ({ percent }) => {
+        setDownloadState({
+          label: `Downloading ZIP archive (${photos.length} photos)...`,
+          percent: percent ?? 60,
+        });
+      });
+      const slug = (galleryData?.trip?.title || 'trippix-memories')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-');
+      api.triggerBlobDownload(blob, `${slug}-photos.zip`);
+      setActionMsg(`Downloaded ZIP archive with ${photos.length} matched photo(s).`);
+    } catch (err) {
+      setError(err.message || 'Failed to download ZIP archive');
+    } finally {
+      setDownloadState(null);
+    }
+  };
+
+  const handleDownloadSingle = async (photo) => {
+    setError('');
+    setDownloadState({ label: `Downloading ${photo.original_filename}...`, percent: 0 });
+    try {
+      const blob = await api.downloadPhotoBlob(selectedTripId, photo.id, ({ percent }) => {
+        setDownloadState({
+          label: `Downloading ${photo.original_filename}...`,
+          percent: percent ?? 60,
+        });
+      });
+      api.triggerBlobDownload(blob, photo.original_filename);
+    } catch (err) {
+      setError(err.message || 'Download failed');
+    } finally {
+      setDownloadState(null);
+    }
+  };
 
   const handleReportQuick = async (photoId) => {
     const reason = window.prompt(
@@ -87,14 +136,14 @@ export function PersonalGalleryPage() {
   const handleDeleteFaceData = async () => {
     if (
       !window.confirm(
-        'Delete your facial embedding and clear all matched photos for this trip? You can re-verify anytime.'
+        'Withdraw consent, delete your facial embedding, and clear all matched photos for this trip? You can re-verify anytime.'
       )
     ) {
       return;
     }
     try {
       await api.deleteFaceData(selectedTripId);
-      setActionMsg('Your facial embedding and matches for this trip have been permanently erased.');
+      setActionMsg('Your consent has been withdrawn and facial data permanently erased for this trip.');
       await loadGallery(selectedTripId);
     } catch (err) {
       setError(err.message || 'Failed to delete face data');
@@ -102,7 +151,9 @@ export function PersonalGalleryPage() {
   };
 
   const photos = galleryData?.photos || [];
+  const visiblePhotos = photos.slice(0, visibleCount);
   const participant = galleryData?.participant;
+  const tripName = galleryData?.trip?.title || '';
 
   return (
     <ParticipantLayout
@@ -111,13 +162,28 @@ export function PersonalGalleryPage() {
       actions={
         selectedTripId && (
           <div className="flex flex-wrap items-center gap-2">
-            <Link to={`/selfie`} className="btn-secondary">
+            <Link to="/selfie" className="btn-secondary">
               <ScanFace className="h-4 w-4" />
               {participant?.selfie_verified ? 'Update Selfie' : 'Verify Selfie'}
             </Link>
-            <Link to={`/downloads?tripId=${selectedTripId}`} className="btn-primary">
+            {photos.length > 0 && (
+              <button
+                type="button"
+                disabled={Boolean(downloadState)}
+                onClick={handleDownloadAll}
+                className="btn-primary"
+              >
+                {downloadState ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <FileArchive className="h-4 w-4" />
+                )}
+                Download All ({photos.length})
+              </button>
+            )}
+            <Link to={`/downloads?tripId=${selectedTripId}`} className="btn-secondary">
               <Download className="h-4 w-4" />
-              Download Center ({photos.length})
+              Download Center
             </Link>
           </div>
         )
@@ -134,6 +200,21 @@ export function PersonalGalleryPage() {
         <div className="mb-6 flex items-center gap-2.5 rounded-xl border border-accent-border bg-accent-soft px-4 py-3 text-sm text-accent-dark">
           <ShieldCheck className="h-4 w-4 shrink-0" />
           <span>{actionMsg}</span>
+        </div>
+      )}
+
+      {downloadState && (
+        <div className="card mb-6 p-4">
+          <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-ink">
+            <span>{downloadState.label}</span>
+            <span>{downloadState.percent}%</span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200">
+            <div
+              className="h-full rounded-full bg-accent transition-all duration-150"
+              style={{ width: `${downloadState.percent}%` }}
+            />
+          </div>
         </div>
       )}
 
@@ -184,7 +265,7 @@ export function PersonalGalleryPage() {
                 className="btn-ghost text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                Delete My Face Data
+                Withdraw Consent &amp; Delete Face Data
               </button>
             )}
           </div>
@@ -221,66 +302,98 @@ export function PersonalGalleryPage() {
               }
             />
           ) : (
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-              {photos.map((photo) => (
-                <div
-                  key={photo.id}
-                  className="card group overflow-hidden transition-shadow hover:shadow-elevated"
-                >
-                  <Link
-                    to={`/gallery/photo/${photo.id}?tripId=${selectedTripId}`}
-                    className="relative block aspect-[4/3] overflow-hidden bg-zinc-100"
+            <>
+              <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                {visiblePhotos.map((photo) => (
+                  <div
+                    key={photo.id}
+                    className="card group overflow-hidden transition-shadow hover:shadow-elevated"
                   >
-                    <img
-                      src={resolveMediaUrl(photo.signed_url)}
-                      alt={photo.original_filename}
-                      loading="lazy"
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                    <span className="absolute top-2.5 left-2.5 rounded-full bg-black/65 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
-                      {(photo.similarity * 100).toFixed(0)}% match
-                    </span>
-                  </Link>
+                    <Link
+                      to={`/gallery/photo/${photo.id}?tripId=${selectedTripId}`}
+                      className="relative block aspect-[4/3] overflow-hidden bg-zinc-100"
+                    >
+                      <img
+                        src={resolveMediaUrl(photo.signed_url)}
+                        alt={photo.original_filename}
+                        loading="lazy"
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                      <span className="absolute top-2.5 left-2.5 rounded-full bg-black/65 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
+                        {(photo.confidence_percent ?? photo.similarity * 100).toFixed(0)}% match
+                      </span>
+                    </Link>
 
-                  <div className="flex items-center justify-between gap-2 px-3.5 py-3">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-ink">
-                        {photo.original_filename}
-                      </p>
-                      <p className="text-[11px] text-ink-subtle">
-                        {photo.faces_detected} {photo.faces_detected === 1 ? 'person' : 'people'}
-                      </p>
-                    </div>
+                    <div className="px-3.5 py-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-semibold text-ink">
+                            {photo.original_filename}
+                          </p>
+                          <p className="truncate text-[11px] font-medium text-accent-dark">
+                            {tripName}
+                          </p>
+                        </div>
 
-                    <div className="flex items-center gap-1">
-                      <Link
-                        to={`/gallery/photo/${photo.id}?tripId=${selectedTripId}`}
-                        title="Preview"
-                        className="rounded-lg p-1.5 text-ink-muted hover:bg-zinc-100 hover:text-ink"
-                      >
-                        <Eye className="h-4 w-4" />
-                      </Link>
-                      <a
-                        href={resolveMediaUrl(photo.download_url)}
-                        download={photo.original_filename}
-                        title="Download"
-                        className="rounded-lg p-1.5 text-ink-muted hover:bg-zinc-100 hover:text-ink"
-                      >
-                        <Download className="h-4 w-4" />
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => handleReportQuick(photo.id)}
-                        title="Report incorrect match"
-                        className="rounded-lg p-1.5 text-ink-muted hover:bg-red-50 hover:text-red-600"
-                      >
-                        <Flag className="h-4 w-4" />
-                      </button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <Link
+                            to={`/gallery/photo/${photo.id}?tripId=${selectedTripId}`}
+                            title="Preview"
+                            className="rounded-lg p-1.5 text-ink-muted hover:bg-zinc-100 hover:text-ink"
+                          >
+                            <Eye className="h-4 w-4" />
+                          </Link>
+                          <button
+                            type="button"
+                            disabled={Boolean(downloadState)}
+                            onClick={() => handleDownloadSingle(photo)}
+                            title="Download"
+                            className="rounded-lg p-1.5 text-ink-muted hover:bg-zinc-100 hover:text-ink disabled:opacity-40"
+                          >
+                            <Download className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleReportQuick(photo.id)}
+                            title="Report incorrect match"
+                            className="rounded-lg p-1.5 text-ink-muted hover:bg-red-50 hover:text-red-600"
+                          >
+                            <Flag className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="mt-2 flex items-center justify-between border-t border-zinc-100 pt-2 text-[11px] text-ink-subtle">
+                        <span className="inline-flex items-center gap-1">
+                          <Calendar className="h-3 w-3" />
+                          {photo.uploaded_at
+                            ? new Date(photo.uploaded_at).toLocaleDateString()
+                            : '—'}
+                        </span>
+                        <span>
+                          {photo.faces_detected} {photo.faces_detected === 1 ? 'person' : 'people'}
+                        </span>
+                      </div>
                     </div>
                   </div>
+                ))}
+              </div>
+
+              {photos.length > visibleCount && (
+                <div className="mt-8 flex flex-col items-center gap-2">
+                  <p className="text-xs text-ink-subtle">
+                    Showing {visiblePhotos.length} of {photos.length} matched photos
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+                    className="btn-secondary"
+                  >
+                    Load More Photos
+                  </button>
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
         </>
       )}

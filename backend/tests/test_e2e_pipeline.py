@@ -240,12 +240,36 @@ def test_full_multi_participant_ai_workflow(client, tmp_path):
     bob_filenames = {p["original_filename"] for p in gal_b.json()["photos"]}
     assert bob_filenames == {"solo_b.jpg", "group_ab.jpg"}
 
-    # 9. RBAC: Alice cannot preview Bob's solo photo
+    # 9. RBAC & Pagination: Alice cannot preview or download Bob's solo photo; pagination works
+    p1 = client.get(f"/api/participant/trips/{trip_id}/gallery?page=1&limit=1", headers=alice_headers)
+    assert p1.status_code == 200
+    assert p1.json()["total_count"] == 2
+    assert len(p1.json()["photos"]) == 1
+
     forbidden = client.get(
         f"/api/participant/trips/{trip_id}/photos/{photos_by_name['solo_b.jpg']}",
         headers=alice_headers,
     )
     assert forbidden.status_code == 403
+
+    forbidden_dl = client.get(
+        f"/api/participant/trips/{trip_id}/photos/{photos_by_name['solo_b.jpg']}/download",
+        headers=alice_headers,
+    )
+    assert forbidden_dl.status_code == 403
+
+    unauth_dl = client.get(
+        f"/api/participant/trips/{trip_id}/photos/{photos_by_name['solo_a.jpg']}/download"
+    )
+    assert unauth_dl.status_code == 401
+
+    ok_dl = client.get(
+        f"/api/participant/trips/{trip_id}/photos/{photos_by_name['solo_a.jpg']}/download",
+        headers=alice_headers,
+    )
+    assert ok_dl.status_code == 200
+    assert ok_dl.content == photo_a_bytes
+    assert int(ok_dl.headers.get("content-length", 0)) == len(photo_a_bytes)
 
     # 10. Signed URL works and tampered token fails
     signed_url = gal_a.json()["photos"][0]["signed_url"]
@@ -255,13 +279,21 @@ def test_full_multi_participant_ai_workflow(client, tmp_path):
     media_bad = client.get(signed_url + "tamper")
     assert media_bad.status_code == 403
 
-    # 11. ZIP download contains Alice's 2 matched photos
+    # 11. ZIP download contains Alice's 2 matched photos & rejects unauthorized photo_ids
+    bad_zip = client.post(
+        f"/api/participant/trips/{trip_id}/downloads/zip",
+        headers=alice_headers,
+        json={"photo_ids": [photos_by_name["solo_b.jpg"]]},
+    )
+    assert bad_zip.status_code == 403
+
     zip_res = client.post(
         f"/api/participant/trips/{trip_id}/downloads/zip",
         headers=alice_headers,
         json={},
     )
     assert zip_res.status_code == 200
+    assert int(zip_res.headers.get("content-length", 0)) == len(zip_res.content)
     with zipfile.ZipFile(io.BytesIO(zip_res.content), "r") as zf:
         assert set(zf.namelist()) == {"solo_a.jpg", "group_ab.jpg"}
 

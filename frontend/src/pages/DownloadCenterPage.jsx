@@ -28,6 +28,7 @@ export function DownloadCenterPage() {
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [zipLoading, setZipLoading] = useState(false);
+  const [downloadState, setDownloadState] = useState(null);
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
 
@@ -88,29 +89,48 @@ export function DownloadCenterPage() {
     }
   };
 
-  const handleDownloadZip = async () => {
-    if (selectedIds.size === 0) return;
+  const handleDownloadZip = async (overrideIds = null) => {
+    const targetIds = overrideIds || Array.from(selectedIds);
+    if (targetIds.length === 0) return;
     setZipLoading(true);
     setError('');
     setStatusMsg('');
+    setDownloadState({ label: `Preparing ZIP (${targetIds.length} photos)...`, percent: 0 });
     try {
-      const blob = await api.downloadZipBlob(selectedTripId, Array.from(selectedIds));
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
+      const blob = await api.downloadZipBlob(selectedTripId, targetIds, ({ percent }) => {
+        setDownloadState({
+          label: `Downloading ZIP (${targetIds.length} photos)...`,
+          percent: percent ?? 60,
+        });
+      });
       const slug = (data?.trip?.title || 'trippix-memories')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-');
-      a.download = `${slug}-photos.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setStatusMsg(`Downloaded ZIP archive with ${selectedIds.size} photo(s).`);
+      api.triggerBlobDownload(blob, `${slug}-photos.zip`);
+      setStatusMsg(`Downloaded ZIP archive with ${targetIds.length} photo(s).`);
     } catch (err) {
       setError(err.message || 'ZIP download failed');
     } finally {
       setZipLoading(false);
+      setDownloadState(null);
+    }
+  };
+
+  const handleDownloadSingle = async (photo) => {
+    setError('');
+    setDownloadState({ label: `Downloading ${photo.original_filename}...`, percent: 0 });
+    try {
+      const blob = await api.downloadPhotoBlob(selectedTripId, photo.id, ({ percent }) => {
+        setDownloadState({
+          label: `Downloading ${photo.original_filename}...`,
+          percent: percent ?? 60,
+        });
+      });
+      api.triggerBlobDownload(blob, photo.original_filename);
+    } catch (err) {
+      setError(err.message || 'Photo download failed');
+    } finally {
+      setDownloadState(null);
     }
   };
 
@@ -225,25 +245,53 @@ export function DownloadCenterPage() {
                 )}
               </div>
 
-              <button
-                type="button"
-                disabled={zipLoading || selectedIds.size === 0}
-                onClick={handleDownloadZip}
-                className="btn-primary w-full shrink-0 sm:w-auto"
-              >
-                {zipLoading ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Building ZIP...
-                  </>
-                ) : (
-                  <>
+              <div className="flex flex-wrap gap-2">
+                {photos.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={zipLoading || Boolean(downloadState)}
+                    onClick={() => handleDownloadZip(photos.map((p) => p.id))}
+                    className="btn-secondary w-full shrink-0 sm:w-auto"
+                  >
                     <FileArchive className="h-4 w-4" />
-                    Download ZIP ({selectedIds.size})
-                  </>
+                    Download All ({photos.length})
+                  </button>
                 )}
-              </button>
+                <button
+                  type="button"
+                  disabled={zipLoading || Boolean(downloadState) || selectedIds.size === 0}
+                  onClick={() => handleDownloadZip()}
+                  className="btn-primary w-full shrink-0 sm:w-auto"
+                >
+                  {zipLoading ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Building ZIP...
+                    </>
+                  ) : (
+                    <>
+                      <FileArchive className="h-4 w-4" />
+                      Download Selected ({selectedIds.size})
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
+
+            {downloadState && (
+              <div className="card p-4">
+                <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-ink">
+                  <span>{downloadState.label}</span>
+                  <span>{downloadState.percent}%</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200">
+                  <div
+                    className="h-full rounded-full bg-accent transition-all duration-150"
+                    style={{ width: `${downloadState.percent}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {photos.length === 0 ? (
               <EmptyState
@@ -293,14 +341,15 @@ export function DownloadCenterPage() {
                         </div>
                       </div>
 
-                      <a
-                        href={resolveMediaUrl(photo.download_url)}
-                        download={photo.original_filename}
+                      <button
+                        type="button"
+                        disabled={Boolean(downloadState)}
+                        onClick={() => handleDownloadSingle(photo)}
                         className="btn-secondary w-full shrink-0 !px-3.5 !py-2 text-xs sm:w-auto"
                       >
                         <Download className="h-3.5 w-3.5" />
                         Download
-                      </a>
+                      </button>
                     </div>
                   );
                 })}

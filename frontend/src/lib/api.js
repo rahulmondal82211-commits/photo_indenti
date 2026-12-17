@@ -1,4 +1,4 @@
-const API_BASE = import.meta.env.VITE_API_URL || '';
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 
 const TOKEN_KEY = 'trippix_token';
 const USER_KEY = 'trippix_user';
@@ -215,7 +215,13 @@ export const api = {
     fd.append('consent_given', String(Boolean(consentGiven)));
     return uploadWithProgress(`/api/participant/trips/${tripId}/selfie`, fd, onProgress);
   },
-  getPersonalGallery: (tripId) => request(`/api/participant/trips/${tripId}/gallery`),
+  getPersonalGallery: (tripId, page = null, limit = null) => {
+    const params = new URLSearchParams();
+    if (page != null) params.set('page', String(page));
+    if (limit != null) params.set('limit', String(limit));
+    const qs = params.toString();
+    return request(`/api/participant/trips/${tripId}/gallery${qs ? `?${qs}` : ''}`);
+  },
   getPhotoDetail: (tripId, photoId) => request(`/api/participant/trips/${tripId}/photos/${photoId}`),
   reportIncorrectMatch: (tripId, photoId, reason) =>
     request(`/api/participant/trips/${tripId}/photos/${photoId}/report`, {
@@ -223,25 +229,73 @@ export const api = {
       body: JSON.stringify({ reason }),
     }),
   getDownloadCenter: (tripId) => request(`/api/participant/trips/${tripId}/downloads`),
-  downloadZipBlob: async (tripId, photoIds = null) => {
+  downloadWithProgress: async (path, options = {}, onProgress = null) => {
     const token = getStoredToken();
-    const res = await fetch(`${API_BASE}/api/participant/trips/${tripId}/downloads/zip`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ photo_ids: photoIds }),
-    });
+    const headers = new Headers(options.headers || {});
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
     if (!res.ok) {
       const text = await res.text();
-      let msg = 'ZIP download failed';
+      let msg = 'Download failed';
       try {
         msg = JSON.parse(text).detail || msg;
       } catch {}
       throw new Error(msg);
     }
-    return res.blob();
+
+    const totalHeader = res.headers.get('content-length');
+    const totalBytes = totalHeader ? parseInt(totalHeader, 10) : 0;
+
+    if (!res.body || !onProgress) {
+      const blob = await res.blob();
+      if (onProgress) onProgress({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
+      return blob;
+    }
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loadedBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loadedBytes += value.byteLength;
+      const percent = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : null;
+      onProgress({ percent, loadedBytes, totalBytes });
+    }
+
+    onProgress({ percent: 100, loadedBytes, totalBytes: totalBytes || loadedBytes });
+    const mime = res.headers.get('content-type') || 'application/octet-stream';
+    return new Blob(chunks, { type: mime });
+  },
+  downloadPhotoBlob: (tripId, photoId, onProgress = null) =>
+    api.downloadWithProgress(
+      `/api/participant/trips/${tripId}/photos/${photoId}/download`,
+      { method: 'GET' },
+      onProgress
+    ),
+  downloadZipBlob: (tripId, photoIds = null, onProgress = null) =>
+    api.downloadWithProgress(
+      `/api/participant/trips/${tripId}/downloads/zip`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photo_ids: photoIds }),
+      },
+      onProgress
+    ),
+  triggerBlobDownload: (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   },
   deleteFaceData: (tripId) =>
     request(`/api/participant/trips/${tripId}/face-data`, {

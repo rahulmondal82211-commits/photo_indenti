@@ -3,9 +3,11 @@ import json
 import uuid
 import zipfile
 from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import Response, StreamingResponse
 
 from app.ai_service import ai_service
 from app.config import settings
@@ -192,9 +194,25 @@ async def upload_selfie(
 
 
 @router.get("/trips/{trip_id}/gallery")
-def get_personal_gallery(trip_id: str, user: dict = Depends(require_participant)):
+def get_personal_gallery(
+    trip_id: str,
+    page: int = Query(default=1, ge=1),
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
+    user: dict = Depends(require_participant),
+):
     trip, part = _get_membership_or_404(trip_id, user["id"])
-    photos = _get_matched_photos_for_participant(trip_id, part["id"]) if part["selfie_verified"] else []
+    all_photos = (
+        _get_matched_photos_for_participant(trip_id, part["id"])
+        if (part["selfie_verified"] and part["consent_given"])
+        else []
+    )
+    total_count = len(all_photos)
+    if limit is not None:
+        start = (page - 1) * limit
+        paged_photos = all_photos[start : start + limit]
+    else:
+        paged_photos = all_photos
+
     return {
         "trip": {
             "id": trip["id"],
@@ -207,14 +225,17 @@ def get_personal_gallery(trip_id: str, user: dict = Depends(require_participant)
             "consent_given": bool(part["consent_given"]),
             "selfie_verified": bool(part["selfie_verified"]),
         },
-        "photos": photos,
+        "total_count": total_count,
+        "page": page,
+        "limit": limit or total_count,
+        "photos": paged_photos,
     }
 
 
 @router.get("/trips/{trip_id}/photos/{photo_id}")
 def get_photo_detail(trip_id: str, photo_id: str, user: dict = Depends(require_participant)):
     trip, part = _get_membership_or_404(trip_id, user["id"])
-    if not part["selfie_verified"]:
+    if not part["selfie_verified"] or not part["consent_given"]:
         raise HTTPException(status_code=403, detail="Please verify your selfie first.")
 
     photos = _get_matched_photos_for_participant(trip_id, part["id"])
@@ -234,6 +255,39 @@ def get_photo_detail(trip_id: str, photo_id: str, user: dict = Depends(require_p
         },
         "photo": match,
     }
+
+
+@router.get("/trips/{trip_id}/photos/{photo_id}/download")
+def download_authorized_photo(trip_id: str, photo_id: str, user: dict = Depends(require_participant)):
+    """Verify participant authorization before streaming a single matched photograph."""
+    _, part = _get_membership_or_404(trip_id, user["id"])
+    if not part["selfie_verified"] or not part["consent_given"]:
+        raise HTTPException(status_code=403, detail="Please verify your selfie with consent first.")
+
+    matched = _get_matched_photos_for_participant(trip_id, part["id"])
+    if not any(p["id"] == photo_id for p in matched):
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorized to download this photograph.",
+        )
+
+    photo_row = select_one("photos", {"id": photo_id, "trip_id": trip_id})
+    if not photo_row:
+        raise HTTPException(status_code=404, detail="Photograph not found.")
+
+    try:
+        content = storage.download_bytes(photo_row["storage_path"])
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Photograph missing from storage.")
+
+    filename = Path(photo_row["original_filename"]).name
+    ascii_name = filename.encode("ascii", "ignore").decode("ascii").replace('"', "_") or "photo.jpg"
+    headers = {
+        "Content-Length": str(len(content)),
+        "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(filename)}',
+        "Cache-Control": "private, no-store",
+    }
+    return Response(content=content, media_type=photo_row["mime_type"] or "application/octet-stream", headers=headers)
 
 
 @router.post("/trips/{trip_id}/photos/{photo_id}/report")
@@ -321,10 +375,14 @@ def download_zip(
                 arcname = name
             zf.writestr(arcname, content)
 
-    buf.seek(0)
+    zip_bytes = buf.getvalue()
     safe_title = "".join(c if c.isalnum() else "-" for c in trip["title"]).strip("-").lower() or "trippix"
-    headers = {"Content-Disposition": f'attachment; filename="{safe_title}-photos.zip"'}
-    return StreamingResponse(buf, media_type="application/zip", headers=headers)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{safe_title}-photos.zip"',
+        "Content-Length": str(len(zip_bytes)),
+        "Cache-Control": "private, no-store",
+    }
+    return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
 
 @router.delete("/trips/{trip_id}/face-data")

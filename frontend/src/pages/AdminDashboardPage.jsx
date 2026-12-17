@@ -86,10 +86,12 @@ export function AdminDashboardPage() {
   const totals = trips.reduce(
     (acc, t) => ({
       photos: acc.photos + (t.photo_count || 0),
+      processed: acc.processed + (t.processed_photos || 0),
       participants: acc.participants + (t.participant_count || 0),
       uncertain: acc.uncertain + (t.uncertain_count || 0),
+      failedJobs: acc.failedJobs + (t.ai_status === 'failed' || (t.failed_photos || 0) > 0 ? 1 : 0),
     }),
-    { photos: 0, participants: 0, uncertain: 0 }
+    { photos: 0, processed: 0, participants: 0, uncertain: 0, failedJobs: 0 }
   );
 
   return (
@@ -104,18 +106,26 @@ export function AdminDashboardPage() {
       }
     >
       {/* Summary Stats */}
-      <div className="mb-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+      <div className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-5">
         {[
-          { label: 'Active Trips', value: trips.length },
           { label: 'Uploaded Photos', value: totals.photos },
-          { label: 'Participants Joined', value: totals.participants },
+          { label: 'Processed Photos', value: totals.processed },
+          { label: 'Participants', value: totals.participants },
           { label: 'Pending Reviews', value: totals.uncertain },
+          { label: 'Failed Jobs', value: totals.failedJobs, alert: totals.failedJobs > 0 },
         ].map((stat) => (
-          <div key={stat.label} className="card p-4 sm:p-5">
+          <div
+            key={stat.label}
+            className={`card p-4 sm:p-5 ${stat.alert ? 'border-red-200 bg-red-50/40' : ''}`}
+          >
             <p className="text-[11px] font-medium uppercase tracking-wider text-ink-subtle sm:text-xs">
               {stat.label}
             </p>
-            <p className="mt-1.5 font-display text-xl font-bold text-ink sm:mt-2 sm:text-2xl">
+            <p
+              className={`mt-1.5 font-display text-xl font-bold sm:mt-2 sm:text-2xl ${
+                stat.alert ? 'text-red-700' : 'text-ink'
+              }`}
+            >
               {stat.value}
             </p>
           </div>
@@ -173,6 +183,8 @@ export function AdminDashboardPage() {
                           ? 'bg-accent-soft text-accent-dark'
                           : trip.ai_status === 'processing'
                           ? 'bg-amber-50 text-amber-700'
+                          : trip.ai_status === 'failed'
+                          ? 'bg-red-50 text-red-700'
                           : 'bg-zinc-100 text-ink-muted'
                       }`}
                     >
@@ -194,8 +206,14 @@ export function AdminDashboardPage() {
                       </span>
                     )}
                     <span>{trip.photo_count || 0} photos</span>
+                    <span>{trip.processed_photos || 0} processed</span>
                     <span>{trip.faces_count || 0} faces indexed</span>
                     <span>{trip.participant_count || 0} participants</span>
+                    {(trip.failed_photos || 0) > 0 && (
+                      <span className="font-medium text-red-600">
+                        {trip.failed_photos} failed
+                      </span>
+                    )}
                   </div>
                 </div>
 

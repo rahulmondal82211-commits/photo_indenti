@@ -5,11 +5,14 @@ services:
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
     envVars:
       - key: SECRET_KEY
         generateValue: true
       - key: FRONTEND_ORIGINS
         sync: false
+      - key: MAX_UPLOAD_MB
+        value: "20"
       - key: DATABASE_URL
         sync: false
       - key: SUPABASE_URL
@@ -18,3 +21,7 @@ services:
         sync: false
       - key: SUPABASE_STORAGE_BUCKET
         value: trippix-photos
+      - key: DEFAULT_ADMIN_EMAIL
+        sync: false
+      - key: DEFAULT_ADMIN_PASSWORD
+        sync: false

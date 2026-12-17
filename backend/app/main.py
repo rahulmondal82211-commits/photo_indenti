@@ -1,10 +1,11 @@
+import logging
 import mimetypes
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import settings
 from app.db import init_db
@@ -12,10 +13,23 @@ from app.routers import ai, auth, participant, photos, trips
 from app.security import verify_signed_file_token
 from app.storage import storage
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("trippix")
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if settings.SECRET_KEY == "trippix-dev-secret-change-me-in-production-2026":
+        logger.warning("SECRET_KEY is using the default dev value. Set a strong SECRET_KEY in production.")
     init_db()
+    logger.info(
+        "TripPix API started (db=%s, storage=%s)",
+        "postgresql" if settings.use_postgres else ("supabase" if settings.use_supabase_db else "sqlite"),
+        "supabase" if settings.use_supabase_storage else "local-signed",
+    )
     yield
 
 
@@ -26,12 +40,19 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.FRONTEND_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 app.include_router(auth.router)

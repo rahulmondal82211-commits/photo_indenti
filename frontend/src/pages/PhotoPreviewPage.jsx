@@ -28,6 +28,7 @@ export function PhotoPreviewPage() {
   const [reason, setReason] = useState('');
   const [reporting, setReporting] = useState(false);
   const [reportedDone, setReportedDone] = useState(false);
+  const [downloadPercent, setDownloadPercent] = useState(null);
 
   useEffect(() => {
     const queryTripId = searchParams.get('tripId') || '';
@@ -81,6 +82,22 @@ export function PhotoPreviewPage() {
     }
   };
 
+  const handleDownloadFull = async () => {
+    if (!photo || !tripId) return;
+    setError('');
+    setDownloadPercent(0);
+    try {
+      const blob = await api.downloadPhotoBlob(tripId, photo.id, ({ percent }) => {
+        setDownloadPercent(percent ?? 60);
+      });
+      api.triggerBlobDownload(blob, photo.original_filename);
+    } catch (err) {
+      setError(err.message || 'Download failed');
+    } finally {
+      setDownloadPercent(null);
+    }
+  };
+
   return (
     <ParticipantLayout
       title={photo?.original_filename || 'Photo Preview'}
@@ -130,9 +147,21 @@ export function PhotoPreviewPage() {
             <div className="card p-6">
               <h2 className="font-display text-base font-bold text-ink">Photo Details</h2>
               <dl className="mt-4 space-y-3 text-sm">
+                {trip?.title && (
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-ink-subtle">Trip</dt>
+                    <dd className="truncate font-medium text-ink">{trip.title}</dd>
+                  </div>
+                )}
                 <div className="flex justify-between gap-4">
                   <dt className="text-ink-subtle">Filename</dt>
                   <dd className="truncate font-medium text-ink">{photo.original_filename}</dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt className="text-ink-subtle">Uploaded</dt>
+                  <dd className="font-medium text-ink">
+                    {photo.uploaded_at ? new Date(photo.uploaded_at).toLocaleDateString() : '—'}
+                  </dd>
                 </div>
                 <div className="flex justify-between gap-4">
                   <dt className="text-ink-subtle">Resolution</dt>
@@ -163,14 +192,34 @@ export function PhotoPreviewPage() {
               </dl>
 
               <div className="mt-6 space-y-2.5">
-                <a
-                  href={resolveMediaUrl(photo.download_url)}
-                  download={photo.original_filename}
+                {downloadPercent !== null && (
+                  <div className="rounded-xl border border-zinc-200 bg-canvas p-3">
+                    <div className="mb-1 flex justify-between text-xs font-medium text-ink">
+                      <span>Downloading photo...</span>
+                      <span>{downloadPercent}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200">
+                      <div
+                        className="h-full rounded-full bg-accent transition-all duration-150"
+                        style={{ width: `${downloadPercent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={downloadPercent !== null}
+                  onClick={handleDownloadFull}
                   className="btn-primary w-full py-3"
                 >
-                  <Download className="h-4 w-4" />
+                  {downloadPercent !== null ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4" />
+                  )}
                   Download Full Resolution
-                </a>
+                </button>
 
                 <button
                   type="button"

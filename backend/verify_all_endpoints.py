@@ -132,13 +132,13 @@ def main() -> None:
             ai_start = c.post(f"/api/admin/trips/{trip_id}/ai/process", headers=admin_headers, json={"reprocess_all": True})
             assert ai_start.status_code == 200
             ai_status = None
-            for _ in range(30):
+            for _ in range(90):
                 st = c.get(f"/api/admin/trips/{trip_id}/ai/status", headers=admin_headers).json()
-                if st["ai_status"] == "completed":
+                if st["ai_status"] in ("completed", "failed"):
                     ai_status = st
                     break
-                time.sleep(0.5)
-            assert ai_status is not None and ai_status["faces_detected"] == 4, ai_status
+                time.sleep(1.0)
+            assert ai_status is not None and ai_status["ai_status"] == "completed" and ai_status["faces_detected"] == 4, ai_status
             print(f"[OK] AI processing completed ({ai_status['faces_detected']} faces indexed)")
 
             # 6. Participant Registration, Login, Join Trip & Selfie Verification
@@ -181,23 +181,32 @@ def main() -> None:
             assert sb.status_code == 200 and sb.json()["matched_count"] == 2, sb.text
             print("[OK] Participant registration, login, and selfie matching")
 
-            # 7. Secure Galleries, Photo Preview, RBAC & Signed Downloads
+            # 7. Secure Galleries, Pagination, Photo Preview, RBAC & Signed/Authorized Downloads
             ga = c.get(f"/api/participant/trips/{trip_id}/gallery", headers=alice_headers)
             assert ga.status_code == 200
             assert {p["original_filename"] for p in ga.json()["photos"]} == {"solo_a.jpg", "group_ab.jpg"}
             assert "embedding" not in json.dumps(ga.json())
 
+            ga_page1 = c.get(f"/api/participant/trips/{trip_id}/gallery?page=1&limit=1", headers=alice_headers)
+            assert ga_page1.status_code == 200 and ga_page1.json()["total_count"] == 2 and len(ga_page1.json()["photos"]) == 1
+
             assert c.get(f"/api/participant/trips/{trip_id}/photos/{by_name['solo_a.jpg']}", headers=alice_headers).status_code == 200
             assert c.get(f"/api/participant/trips/{trip_id}/photos/{by_name['solo_b.jpg']}", headers=alice_headers).status_code == 403
+            assert c.get(f"/api/participant/trips/{trip_id}/photos/{by_name['solo_b.jpg']}/download", headers=alice_headers).status_code == 403
+            assert c.get(f"/api/participant/trips/{trip_id}/photos/{by_name['solo_a.jpg']}/download").status_code == 401
+
+            single_dl = c.get(f"/api/participant/trips/{trip_id}/photos/{by_name['solo_a.jpg']}/download", headers=alice_headers)
+            assert single_dl.status_code == 200 and single_dl.content == photo_a
 
             dl = c.get(f"/api/participant/trips/{trip_id}/downloads", headers=alice_headers)
             assert dl.status_code == 200 and len(dl.json()["photos"]) == 2
 
+            assert c.post(f"/api/participant/trips/{trip_id}/downloads/zip", headers=alice_headers, json={"photo_ids": [by_name["solo_b.jpg"]]}).status_code == 403
             zr = c.post(f"/api/participant/trips/{trip_id}/downloads/zip", headers=alice_headers, json={})
-            assert zr.status_code == 200
+            assert zr.status_code == 200 and int(zr.headers.get("content-length", 0)) == len(zr.content)
             with zipfile.ZipFile(io.BytesIO(zr.content), "r") as zf:
                 assert set(zf.namelist()) == {"solo_a.jpg", "group_ab.jpg"}
-            print("[OK] Personal galleries, RBAC 403 isolation, Photo Preview & ZIP download")
+            print("[OK] Personal galleries, pagination, authorized individual & ZIP downloads, and 401/403 RBAC isolation")
 
             # 8. Report Incorrect Match + Admin Review + Participants List
             rep = c.post(f"/api/participant/trips/{trip_id}/photos/{by_name['group_ab.jpg']}/report", headers=alice_headers, json={"reason": "Test report"})

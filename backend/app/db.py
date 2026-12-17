@@ -161,17 +161,33 @@ def select_all(
 ) -> list[dict]:
     if settings.use_supabase_db:
         sb = get_supabase_client()
-        q = sb.table(table).select(columns)
-        q = _apply_sb_filters(q, where=where, neq=neq, in_filters=in_filters)
-        if order_by:
-            parts = order_by.strip().split()
-            col = parts[0]
-            desc = len(parts) > 1 and parts[1].upper() == "DESC"
-            q = q.order(col, desc=desc)
+
+        def _build_query():
+            q = sb.table(table).select(columns)
+            q = _apply_sb_filters(q, where=where, neq=neq, in_filters=in_filters)
+            if order_by:
+                parts = order_by.strip().split()
+                col = parts[0]
+                desc = len(parts) > 1 and parts[1].upper() == "DESC"
+                q = q.order(col, desc=desc)
+            return q
+
         if limit is not None:
-            q = q.limit(limit)
-        res = q.execute()
-        return list(res.data or [])
+            res = _build_query().limit(limit).execute()
+            return list(res.data or [])
+
+        # Paginate through PostgREST's 1,000-row default cap so large albums never truncate
+        all_rows: list[dict] = []
+        page_size = 1000
+        offset = 0
+        while True:
+            res = _build_query().range(offset, offset + page_size - 1).execute()
+            batch = list(res.data or [])
+            all_rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+        return all_rows
 
     where_sql, params = _build_sql_where(where=where, neq=neq, in_filters=in_filters)
     order_sql = f" ORDER BY {order_by}" if order_by else ""
@@ -242,7 +258,11 @@ def delete_rows(
 
 def get_trip_counts(trip_id: str) -> dict:
     if settings.use_supabase_db:
-        photos = select_all("photos", where={"trip_id": trip_id}, columns="id, faces_detected")
+        photos = select_all(
+            "photos",
+            where={"trip_id": trip_id},
+            columns="id, ai_processed, faces_detected, processing_error",
+        )
         parts = select_all("trip_participants", where={"trip_id": trip_id}, columns="id")
         uncertain = select_all(
             "face_matches",
@@ -252,15 +272,37 @@ def get_trip_counts(trip_id: str) -> dict:
         )
         return {
             "photo_count": len(photos),
+            "processed_photos": sum(1 for p in photos if p.get("ai_processed")),
+            "failed_photos": sum(1 for p in photos if (p.get("processing_error") or "").strip()),
             "faces_count": sum(int(p.get("faces_detected") or 0) for p in photos),
             "participant_count": len(parts),
             "uncertain_count": len(uncertain),
         }
 
-    photo_row = fetch_one(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(faces_detected), 0) AS faces FROM photos WHERE trip_id = ?",
-        (trip_id,),
-    )
+    if settings.use_postgres:
+        photo_row = fetch_one(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN ai_processed THEN 1 ELSE 0 END), 0) AS processed,
+                COALESCE(SUM(CASE WHEN COALESCE(processing_error, '') != '' THEN 1 ELSE 0 END), 0) AS failed,
+                COALESCE(SUM(faces_detected), 0) AS faces
+            FROM photos WHERE trip_id = ?
+            """,
+            (trip_id,),
+        )
+    else:
+        photo_row = fetch_one(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN ai_processed = 1 THEN 1 ELSE 0 END), 0) AS processed,
+                COALESCE(SUM(CASE WHEN COALESCE(processing_error, '') != '' THEN 1 ELSE 0 END), 0) AS failed,
+                COALESCE(SUM(faces_detected), 0) AS faces
+            FROM photos WHERE trip_id = ?
+            """,
+            (trip_id,),
+        )
     part_row = fetch_one("SELECT COUNT(*) AS cnt FROM trip_participants WHERE trip_id = ?", (trip_id,))
     uncertain_row = fetch_one(
         "SELECT COUNT(*) AS cnt FROM face_matches WHERE trip_id = ? AND status IN ('uncertain', 'reported')",
@@ -268,6 +310,8 @@ def get_trip_counts(trip_id: str) -> dict:
     )
     return {
         "photo_count": int(photo_row["cnt"]) if photo_row else 0,
+        "processed_photos": int(photo_row["processed"]) if photo_row else 0,
+        "failed_photos": int(photo_row["failed"]) if photo_row else 0,
         "faces_count": int(photo_row["faces"]) if photo_row else 0,
         "participant_count": int(part_row["cnt"]) if part_row else 0,
         "uncertain_count": int(uncertain_row["cnt"]) if uncertain_row else 0,

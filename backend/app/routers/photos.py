@@ -15,6 +15,7 @@ router = APIRouter(prefix="/api/admin/trips/{trip_id}/photos", tags=["photos"])
 
 ALLOWED_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+MAX_BATCH_FILES = 30
 
 
 def _serialize_photo(photo: dict) -> dict:
@@ -54,6 +55,11 @@ async def upload_trip_photos(
     get_owned_trip_or_404(trip_id, admin["id"])
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Upload at most {MAX_BATCH_FILES} files per batch request.",
+        )
 
     uploaded_records = []
     skipped = []
